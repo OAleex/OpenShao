@@ -50,6 +50,7 @@
 #include "performance_overlay.h"
 #include "runtime_paths.h"
 #include "support_report.h"
+#include "sync/sync_runtime.h"
 #include "updater.h"
 
 namespace fs = std::filesystem;
@@ -67,6 +68,22 @@ std::string Narrow(const std::wstring& text) { auto bytes = fs::path(text).u8str
 toml::table Disk() {
     std::ifstream file(paths::Config(), std::ios::binary);
     return file ? toml::parse(file) : toml::table{};
+}
+fs::path SaveRoot() {
+    return !options.save_dir.empty() ? fs::absolute(options.save_dir) :
+           options.portable_saves ? app::ExeDir() / "hdd" : paths::SaveRoot() / "hdd";
+}
+bool SyncAutomaticEnabled() {
+    try { return Disk()["sync"]["automatic"].value_or(false); } catch (...) { return false; }
+}
+bool WriteSyncAutomatic(bool enabled, std::string& error) {
+    try {
+        auto table = Disk();
+        auto sync = table["sync"].as_table() ? *table["sync"].as_table() : toml::table{};
+        sync.insert_or_assign("automatic", enabled);
+        table.insert_or_assign("sync", sync);
+        return Write(paths::Config(), table, error);
+    } catch (const std::exception& e) { error = e.what(); return false; }
 }
 const char* T(std::string_view key) { return text::C(key); }
 std::string F(std::string_view key, std::initializer_list<std::pair<std::string_view, std::string_view>> values) {
@@ -275,6 +292,24 @@ struct Session {
     bool report_scanned = false;
     float reveal = 0.f;  // the ensō draws itself once when the launcher opens
     footer_layout::CachedCheckPulse cached_check_pulse;
+    // The runtime owns every sync adapter, so the launcher only sees the facade.
+    std::unique_ptr<sync::SyncRuntime> sync;
+
+    void InitSync() {
+        sync = sync::SyncRuntime::Create(
+            SaveRoot(), paths::Root() / "sync-state.json",
+            [] { return SyncAutomaticEnabled(); },
+            [](bool enabled, std::string& error) { return WriteSyncAutomatic(enabled, error); });
+        sync->Initialize();
+    }
+
+    // A normal exit syncs when enabled; starting the game never waits for it.
+    void SyncOnExit() {
+        if (result != 0 || relaunch || !sync) return;
+        if (!sync->Automatic() || !sync->SignedIn()) return;
+        sync->SyncNow();
+        if (!sync->WaitForIdle(std::chrono::seconds(5))) sync->Cancel();
+    }
 
     void GenerateReport() {
         if (report_job.valid()) return;
@@ -428,8 +463,7 @@ struct Session {
         Message(T("message.move_scheduled"), T("message.move_scheduled_text"), true);
     }
     void OpenSaves() {
-        const auto root = !options.save_dir.empty() ? fs::absolute(options.save_dir) :
-                          options.portable_saves ? app::ExeDir() / "hdd" : paths::SaveRoot() / "hdd";
+        const auto root = SaveRoot();
         std::error_code ec;
         if (fs::is_directory(root, ec)) OpenLocation(files::Utf8(root));
         else Message(T("message.no_saves"), F("message.no_saves_text", {{"path", files::Utf8(root)}}));
@@ -526,6 +560,7 @@ struct Session {
         if (reveal < 1.f) return true;
         if (report_job.valid()) return true;
         if (mods && mods->View().busy) return true;
+        if (sync) { const auto view = sync->View(); if (view && view->busy) return true; }
         if (preparing) return true;
         if (updater) { const auto state = updater->Get().state; return state == update::State::Checking || state == update::State::Downloading; }
         return false;
@@ -846,11 +881,45 @@ void FilesPage(Session& s, const Canvas& parent, float W, float H) {
     row(labels[0], s.source.empty() ? std::string(T("play.no_game")) : files::Utf8(s.source), {T("files.change")});
     if (buttons({{T("files.change"), !busy}}, "##game") == 0) s.ChangeGame();
     y += 60;
-    row(labels[1], files::Utf8(s.save_folder), {T("files.move"), T("files.open")});
-    switch (buttons({{T("files.move"), !saves_locked}, {T("files.open"), true}}, "##saves")) {
-        case 0: s.MoveFolder(false); break;
-        case 1: s.OpenSaves(); break;
-        default: break;
+    // Saves row: Move, Open, Sync and the automatic toggle when signed in.
+    {
+        const auto sync_view = s.sync ? s.sync->View() : nullptr;
+        const bool signed_in = sync_view && sync_view->signedIn;
+        const float move_w = ButtonWidth(c, T("files.move"));
+        const float open_w = ButtonWidth(c, T("files.open"));
+        const float sync_w = sync_view ? ButtonWidth(c, T("files.sync")) : 0.f;
+        const float toggle_w = signed_in ? 50.f : 0.f;
+        const float used = 16.f + move_w + 12 + open_w + 12 + (sync_w > 0 ? sync_w + 12 : 0) + toggle_w;
+        const float text_w = std::max(1.f, right - value_x - used);
+        c.Rule(48, right, y);
+        c.Text(Weight::SemiBold, 20, label_x, y + 25, Rgb(color::Paper), labels[1]);
+        c.Text(Weight::Regular, 19, value_x, y + 16, Rgb(color::Mist),
+               c.Fit(Weight::Regular, 19, text_w, files::Utf8(s.save_folder)).c_str());
+        if (signed_in) {
+            const std::string status = F("sync.row_status", {{"account", sync_view->account},
+                {"status", T(sync::SyncStatusKey(sync_view->status))}});
+            c.Text(Weight::Regular, 14, value_x, y + 41, Rgb(color::Dim),
+                   c.Fit(Weight::Regular, 14, text_w, status).c_str());
+            ImGui::SetCursorScreenPos(c.P(value_x, y + 39));
+            ImGui::InvisibleButton("##sync-status", ImVec2(c.S(text_w), c.S(18.f)));
+            if (ImGui::IsItemClicked()) s.sync->OpenDialog();
+        }
+        float x1 = right;
+        if (Button("##saves-move", c, x1 - move_w, y + 16, x1, y + 50, T("files.move"), false, !saves_locked)) s.MoveFolder(false);
+        x1 -= move_w + 12;
+        if (Button("##saves-open", c, x1 - open_w, y + 16, x1, y + 50, T("files.open"), false)) s.OpenSaves();
+        x1 -= open_w + 12;
+        if (sync_view) {
+            if (Button("##saves-sync", c, x1 - sync_w, y + 16, x1, y + 50, T("files.sync"), false, !sync_view->busy))
+                s.sync->SyncNow();
+            x1 -= sync_w + 12;
+        }
+        if (signed_in) {
+            const auto toggle = Item("##sync-auto", c, x1 - 38, y + 22, x1, y + 44);
+            art::Toggle(c, x1 - 38, y + 22, sync_view->automatic, toggle.hovered);
+            if (toggle.hovered) ImGui::SetTooltip("%s", T("sync.automatic_detail"));
+            if (toggle.clicked) s.sync->SetAutomatic(!sync_view->automatic);
+        }
     }
     y += 60;
     row(labels[2], files::Utf8(s.data_folder), {T("files.move"), T("files.open")});
@@ -995,6 +1064,183 @@ void PopupOverlay(Session& s, const Canvas& c, float W, float H) {
     }
 }
 
+const char* SyncStateName(sync::SyncStatus status) {
+    switch (status) {
+        case sync::SyncStatus::SignedOut: return "signed_out";
+        case sync::SyncStatus::Authorizing: return "authorizing";
+        case sync::SyncStatus::Idle: return "idle";
+        case sync::SyncStatus::Syncing: return "syncing";
+        case sync::SyncStatus::Success: return "success";
+        case sync::SyncStatus::Conflict: return "conflict";
+        case sync::SyncStatus::Offline: return "offline";
+        case sync::SyncStatus::Busy: return "busy";
+        case sync::SyncStatus::Error: return "error";
+    }
+    return "error";
+}
+
+// "YYYY-MM-DDTHH:MM:SSZ" in a compact, local-neutral form.
+std::string LastSyncText(const std::string& utc) {
+    if (utc.size() < 16) return utc;
+    std::string out = utc.substr(0, 16);
+    out[10] = ' ';
+    return out;
+}
+
+void SyncDialog(Session& s, const Canvas& c, float W, float H) {
+    const auto view = s.sync ? s.sync->View() : nullptr;
+    if (!view) return;
+    const float pad = 28;
+    const bool authorizing = view->status == sync::SyncStatus::Authorizing;
+    const bool signed_out = !view->signedIn && !authorizing;
+    const bool syncing = view->busy && view->signedIn;
+    // While a conflict choice is being applied, show progress instead of the choices.
+    const bool conflict = view->conflict && !syncing;
+    // The dialog grows to fit the longest translated button row, then the window.
+    const float sign_in_w = ButtonWidth(c, T("sync.sign_in"), 148);
+    const float sign_out_w = ButtonWidth(c, T("sync.sign_out"), 108);
+    const float sync_now_w = ButtonWidth(c, T("sync.sync_now"), 120);
+    const float retry_w = ButtonWidth(c, T("sync.retry"), 120);
+    const float cancel_w = ButtonWidth(c, T("sync.cancel"), 96);
+    const float close_w = ButtonWidth(c, T("sync.close"), 96);
+    const float local_w = ButtonWidth(c, T("sync.keep_local"), 120);
+    const float remote_w = ButtonWidth(c, T("sync.keep_remote"), 120);
+    const float both_w = ButtonWidth(c, T("sync.keep_both"), 120);
+    const float needed = std::max({
+        sign_in_w + 12 + cancel_w,
+        sync_now_w + 12 + sign_out_w + 12 + close_w,
+        retry_w + 12 + sign_out_w + 12 + close_w,
+        local_w + 12 + remote_w + 12 + both_w,
+        cancel_w + 12 + close_w});
+    const float width = std::min(std::max(480.f, needed + pad * 2), std::max(480.f, W - 96));
+    const float x0 = (W - width) / 2, inner = width - pad * 2;
+    const auto height_of = [&](const char* text, float size) {
+        return c.Measure(Weight::Regular, size, text, inner).y;
+    };
+    const float title_h = c.Measure(Weight::SemiBold, 22, T("sync.title")).y;
+
+    float content = 0;
+    if (signed_out) {
+        content = height_of(T("sync.signed_out"), 19) + 14 + height_of(T("sync.privacy"), 16);
+        if (!view->messageKey.empty()) content += height_of(T(view->messageKey.c_str()), 18) + 12;
+    } else if (authorizing) {
+        content = height_of(T("sync.browser_hint"), 19);
+    } else {
+        content = 26 * 2;
+        if (!view->lastSuccessUtc.empty()) content += 26;
+        if (conflict) {
+            content += height_of(T("sync.message_conflict"), 19) + 12;
+            if (!view->remoteDeviceId.empty()) content += 20;
+            if (!view->remoteUpdatedAt.empty()) content += 20;
+        } else if (!view->messageKey.empty()) {
+            content += height_of(T(view->messageKey.c_str()), 18) + 12;
+        }
+        if (view->status == sync::SyncStatus::Syncing && view->filesTotal > 0) content += 24;
+    }
+    const int action_rows = conflict ? 2 : 1;
+    const float height = pad + title_h + 16 + content + 24 +
+                         float(action_rows) * 36 + float(action_rows - 1) * 12 + pad;
+    const float y0 = (H - height) / 2;
+    c.Rect(0, 0, W, H, Rgb(0x15171A, 0.62f));
+    c.Rect(x0, y0, x0 + width, y0 + height, Rgb(color::Slate), 14);
+    c.Outline(x0, y0, x0 + width, y0 + height, Rgb(color::Line), 14);
+    float y = y0 + pad;
+    c.Text(Weight::SemiBold, 22, x0 + pad, y, Rgb(color::Paper), T("sync.title"), inner);
+    y += title_h + 16;
+
+    const float label_x = x0 + pad, value_x = x0 + pad + 96, value_w = inner - 96;
+    if (signed_out) {
+        c.Text(Weight::Regular, 19, label_x, y, Rgb(color::Mist), T("sync.signed_out"), inner);
+        y += height_of(T("sync.signed_out"), 19) + 14;
+        c.Text(Weight::Regular, 16, label_x, y, Rgb(color::Dim), T("sync.privacy"), inner);
+        y += height_of(T("sync.privacy"), 16);
+        if (!view->messageKey.empty()) {
+            y += 12;
+            c.Text(Weight::Regular, 18, label_x, y, Rgb(color::Mist),
+                   T(view->messageKey.c_str()), inner);
+            y += height_of(T(view->messageKey.c_str()), 18);
+        }
+    } else if (authorizing) {
+        c.Text(Weight::Regular, 19, label_x, y, Rgb(color::Mist), T("sync.browser_hint"), inner);
+        y += height_of(T("sync.browser_hint"), 19);
+    } else {
+        c.Text(Weight::Regular, 19, label_x, y + 2, Rgb(color::Dim), T("sync.account"));
+        c.Text(Weight::Regular, 19, value_x, y + 2, Rgb(color::Paper),
+               c.Fit(Weight::Regular, 19, value_w, view->account).c_str());
+        y += 26;
+        c.Text(Weight::Regular, 19, label_x, y + 2, Rgb(color::Dim), T("sync.status"));
+        c.Text(Weight::Regular, 19, value_x, y + 2, Rgb(color::Mist),
+               c.Fit(Weight::Regular, 19, value_w, T(sync::SyncStatusKey(view->status))).c_str());
+        y += 26;
+        if (!view->lastSuccessUtc.empty()) {
+            c.Text(Weight::Regular, 19, label_x, y + 2, Rgb(color::Dim), T("sync.last_sync"));
+            c.Text(Weight::Regular, 19, value_x, y + 2, Rgb(color::Mist),
+                   LastSyncText(view->lastSuccessUtc).c_str());
+            y += 26;
+        }
+        if (conflict) {
+            c.Text(Weight::Regular, 19, label_x, y, Rgb(color::Mist), T("sync.message_conflict"), inner);
+            y += height_of(T("sync.message_conflict"), 19) + 12;
+            if (!view->remoteDeviceId.empty()) {
+                c.Text(Weight::Regular, 16, label_x, y, Rgb(color::Dim),
+                       F("sync.remote_device", {{"device", view->remoteDeviceId}}).c_str(), inner);
+                y += 20;
+            }
+            if (!view->remoteUpdatedAt.empty()) {
+                c.Text(Weight::Regular, 16, label_x, y, Rgb(color::Dim),
+                       F("sync.remote_time", {{"time", LastSyncText(view->remoteUpdatedAt)}}).c_str(), inner);
+                y += 20;
+            }
+        } else if (!view->messageKey.empty()) {
+            c.Text(Weight::Regular, 18, label_x, y, Rgb(color::Mist),
+                   T(view->messageKey.c_str()), inner);
+            y += height_of(T(view->messageKey.c_str()), 18) + 12;
+        }
+        if (view->status == sync::SyncStatus::Syncing && view->filesTotal > 0) {
+            c.Text(Weight::Regular, 16, label_x, y, Rgb(color::Dim),
+                   F("sync.progress_files", {{"done", std::to_string(view->filesDone)},
+                                             {"total", std::to_string(view->filesTotal)}}).c_str());
+            y += 24;
+        }
+    }
+
+    const float by = y0 + height - pad - 36, first = conflict ? by - 48 : by;
+    float bx = x0 + width - pad;
+    if (signed_out) {
+        if (Button("SignIn##sync", c, bx - sign_in_w, by, bx, by + 36, T("sync.sign_in"), true)) s.sync->SignIn();
+        bx -= sign_in_w + 12;
+        if (Button("Cancel##sync", c, bx - cancel_w, by, bx, by + 36, T("sync.cancel"), false)) s.sync->CloseDialog();
+    } else if (authorizing) {
+        if (Button("Cancel##sync", c, bx - cancel_w, by, bx, by + 36, T("sync.cancel"), false)) s.sync->Cancel();
+    } else if (syncing) {
+        if (Button("Cancel##sync", c, bx - cancel_w, by, bx, by + 36, T("sync.cancel"), false)) s.sync->Cancel();
+        bx -= cancel_w + 12;
+        if (Button("Close##sync", c, bx - close_w, by, bx, by + 36, T("sync.close"), false)) s.sync->CloseDialog();
+    } else if (conflict) {
+        float ax = x0 + (width - (local_w + remote_w + both_w + 24)) / 2;
+        if (Button("KeepLocal##sync", c, ax, first, ax + local_w, first + 36, T("sync.keep_local"), true))
+            s.sync->Resolve(sync::ConflictChoice::KeepLocal);
+        ax += local_w + 12;
+        if (Button("KeepRemote##sync", c, ax, first, ax + remote_w, first + 36, T("sync.keep_remote"), true))
+            s.sync->Resolve(sync::ConflictChoice::KeepRemote);
+        ax += remote_w + 12;
+        if (Button("KeepBoth##sync", c, ax, first, ax + both_w, first + 36, T("sync.keep_both"), true))
+            s.sync->Resolve(sync::ConflictChoice::KeepBoth);
+        if (Button("Close##sync", c, bx - close_w, by, bx, by + 36, T("sync.close"), false)) s.sync->CloseDialog();
+    } else {
+        const bool retry = view->status == sync::SyncStatus::Offline ||
+                           view->status == sync::SyncStatus::Busy ||
+                           view->status == sync::SyncStatus::Error;
+        const char* action = T(retry ? "sync.retry" : "sync.sync_now");
+        const float action_w = retry ? retry_w : sync_now_w;
+        if (Button("SyncNow##sync", c, bx - action_w, by, bx, by + 36, action, true)) s.sync->SyncNow();
+        bx -= action_w + 12;
+        if (Button("SignOut##sync", c, bx - sign_out_w, by, bx, by + 36, T("sync.sign_out"), false)) s.sync->SignOut();
+        bx -= sign_out_w + 12;
+        if (Button("Close##sync", c, bx - close_w, by, bx, by + 36, T("sync.close"), false)) s.sync->CloseDialog();
+    }
+}
+
 void GamePage(Session& s, const Canvas& c, float W, float H) {
     const float right = W - 48;
     Header(c, T(s.game_required ? "game.choose_title" : "game.change_title"), T("game.subtitle"), W);
@@ -1115,7 +1361,10 @@ void Draw(Session& s, float scale) {
     const Canvas c{ImGui::GetWindowDrawList(), scale, viewport->Pos};
     const float footer = H - 76;
     art::Background(c, W, H, s.page == Page::Play ? ImVec2(W / 2, 96 + (footer - 96) / 2) : ImVec2(W / 2, -80));
-    const bool modal = s.popup.has_value();
+    const auto sync_view = s.sync ? s.sync->View() : nullptr;
+    const bool popup_modal = s.popup.has_value();
+    const bool sync_modal = !popup_modal && sync_view && sync_view->dialog;
+    const bool modal = popup_modal || sync_modal;
     ImGui::BeginDisabled(modal);
     TopBar(s, c, W);
     switch (s.page) {
@@ -1129,22 +1378,30 @@ void Draw(Session& s, float scale) {
     }
     ImGui::EndDisabled();
     ImGui::End();
-    if (modal) {
+    if (popup_modal || sync_modal) {
         ImGui::SetNextWindowPos(viewport->Pos);
         ImGui::SetNextWindowSize(viewport->Size);
         ImGui::SetNextWindowFocus();
         ImGui::Begin("##popup", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                          ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground);
-        PopupOverlay(s, Canvas{ImGui::GetWindowDrawList(), scale, viewport->Pos}, W, H);
+        const Canvas overlay{ImGui::GetWindowDrawList(), scale, viewport->Pos};
+        if (popup_modal) PopupOverlay(s, overlay, W, H);
+        else SyncDialog(s, overlay, W, H);
         ImGui::End();
     }
 
     const ImGuiIO& io = ImGui::GetIO();
     s.reveal = std::min(1.f, s.reveal + io.DeltaTime / 0.9f);
-    if (modal && s.popup) {
+    if (popup_modal && s.popup) {
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) s.Dismiss();
         else if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) {
             if (s.popup->confirm.empty()) s.Dismiss(); else s.Accept();
+        }
+    } else if (sync_modal) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) s.sync->CloseDialog();
+        else if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) {
+            if (!sync_view->signedIn && !sync_view->busy) s.sync->SignIn();
+            else if (sync_view->signedIn && !sync_view->busy && !sync_view->conflict) s.sync->SyncNow();
         }
     } else if (!modal && s.page == Page::Language) {
         const auto pressed = [](ImGuiKey key) { return ImGui::IsKeyPressed(key, true); };
@@ -1192,6 +1449,18 @@ public:
             if (pressed[0]) { if (s.popup->confirm.empty()) s.Dismiss(); else s.Accept(); }
             else if (pressed[1]) s.Dismiss();
             return;
+        }
+        if (s.sync) {
+            const auto sync_view = s.sync->View();
+            if (sync_view && sync_view->dialog) {
+                if (pressed[1]) s.sync->CloseDialog();
+                else if (pressed[0]) {
+                    if (!sync_view->signedIn && !sync_view->busy) s.sync->SignIn();
+                    else if (sync_view->signedIn && !sync_view->busy && !sync_view->conflict)
+                        s.sync->SyncNow();
+                }
+                return;
+            }
         }
         if (s.page == Page::Language) {
             if (pressed[0]) s.ConfirmLanguage();
@@ -1243,6 +1512,7 @@ public:
     void Publish(const Session& s) {
         std::ostringstream out;
         const auto view = s.mods->View();
+        const auto sync_view = s.sync ? s.sync->View() : nullptr;
         out << "{\"page\":\"" << PageName(s.page) << "\",\"result\":" << s.result << ",\"source\":\"" << Escape(files::Utf8(s.source))
             << "\",\"popup\":";
         if (s.popup) out << "{\"title\":\"" << Escape(s.popup->title) << "\",\"text\":\"" << Escape(s.popup->text) << "\"}";
@@ -1262,7 +1532,19 @@ public:
                 << ",\"enabled\":" << (installed && installed->enabled ? "true" : "false") << "}";
             first = false;
         }
-        out << "],\"check_updates\":" << (s.check_updates ? "true" : "false") << ",\"game_busy\":" << (s.preparing ? "true" : "false")
+        out << "],\"check_updates\":" << (s.check_updates ? "true" : "false")
+            << ",\"sync_signed_in\":" << (sync_view && sync_view->signedIn ? "true" : "false")
+            << ",\"sync_account\":\"" << Escape(sync_view ? sync_view->account : std::string()) << "\""
+            << ",\"sync_state\":\"" << (sync_view ? SyncStateName(sync_view->status) : "signed_out") << "\""
+            << ",\"sync_busy\":" << (sync_view && sync_view->busy ? "true" : "false")
+            << ",\"sync_auto\":" << (sync_view && sync_view->automatic ? "true" : "false")
+            << ",\"sync_status\":\"" << Escape(sync_view ? T(sync::SyncStatusKey(sync_view->status)) : T("sync.status_signed_out")) << "\""
+            << ",\"sync_message\":\"" << Escape(sync_view ? sync_view->message : std::string()) << "\""
+            << ",\"sync_last_result\":\"" << Escape(sync_view ? sync_view->lastResult : std::string()) << "\""
+            << ",\"sync_last_time\":\"" << Escape(sync_view ? sync_view->lastSuccessUtc : std::string()) << "\""
+            << ",\"sync_conflict\":" << (sync_view && sync_view->conflict ? "true" : "false")
+            << ",\"sync_dialog\":" << (sync_view && sync_view->dialog ? "true" : "false")
+            << ",\"game_busy\":" << (s.preparing ? "true" : "false")
             << ",\"discord_presence\":" << (s.discord_presence ? "true" : "false")
             << ",\"game_error\":\"" << Escape(s.game_error) << "\",\"report_busy\":" << (s.report_job.valid()?"true":"false")
             << ",\"report_path\":\"" << Escape(files::Utf8(s.report.zip)) << "\",\"report_error\":\"" << Escape(s.report.error) << "\""
@@ -1306,6 +1588,17 @@ private:
         else if (command == "renderer") s.SetRenderer(argument);
         else if (command == "check-updates") s.SetCheckUpdates(argument == "on");
         else if (command == "discord-presence") s.SetDiscordPresence(argument == "on");
+        else if (command == "sync-login") s.sync->SignIn();
+        else if (command == "sync-cancel-login" || command == "sync-cancel") s.sync->Cancel();
+        else if (command == "sync-now") s.sync->SyncNow();
+        else if (command == "sync-auto") s.sync->SetAutomatic(argument == "on");
+        else if (command == "sync-logout") s.sync->SignOut();
+        else if (command == "sync-dialog") s.sync->OpenDialog();
+        else if (command == "sync-resolve") {
+            if (argument == "local") s.sync->Resolve(sync::ConflictChoice::KeepLocal);
+            else if (argument == "remote") s.sync->Resolve(sync::ConflictChoice::KeepRemote);
+            else if (argument == "both") s.sync->Resolve(sync::ConflictChoice::KeepBoth);
+        }
         else if (command == "mods-refresh") s.mods->Refresh();
         else if (command == "mod-install") s.InstallMod(argument);
         else if (command == "mod-install-file") s.InstallModFile(files::FromUtf8(argument));
@@ -1355,6 +1648,7 @@ bool RunAutomated(Session& s) {
     }
     automation.Publish(s);
     ImGui::DestroyContext();
+    s.SyncOnExit();
     s.mods.reset();
     return s.result == 1;
 }
@@ -1388,6 +1682,7 @@ bool Show() {
     s.data_folder = paths::Root(); s.save_folder = paths::SaveRoot();
     s.check_updates = CheckUpdatesEnabled();
     s.discord_presence = DiscordPresenceEnabled();
+    s.InitSync();
     if (s.language_saved.empty() && (!automated || first_run_test)) s.OpenLanguage(true);
     if (!options.launcher_test.empty()) return RunAutomated(s);
 
@@ -1408,6 +1703,8 @@ bool Show() {
     s.mods = std::make_unique<mods::Browser>(paths::Mods());
     s.updater = std::make_unique<update::Updater>(app::ExeDir(), paths::Cache() / "update", mods::RecompVersion);
     if (s.check_updates) s.updater->Tick();
+    // An automatic run waits for the first interactive screen.
+    if (!s.game_required && s.page != Page::Language) s.sync->RunAutomatic();
     if (!paths::MoveWarning().empty()) s.Message(T("message.folder_move"), paths::MoveWarning());
     {
         Gamepads gamepads;
@@ -1422,6 +1719,7 @@ bool Show() {
         }
     }
     window.Close();
+    s.SyncOnExit();
     s.mods.reset();
     s.updater.reset();
     if (s.relaunch) {

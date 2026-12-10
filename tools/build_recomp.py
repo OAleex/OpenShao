@@ -87,6 +87,10 @@ def windows_build(parser, args, root):
                           '--exe', str(build / 'OpenShao.exe')], 'package.log'))
     if args.disc:
         commands[0][0].append(f'-DOPENSHAO_TEST_DISC={args.disc.resolve()}')
+    if args.google_client_id:
+        commands[0][0].append(f'-DOPENSHAO_GOOGLE_CLIENT_ID={args.google_client_id}')
+    if args.google_client_secret:
+        commands[0][0].append(f'-DOPENSHAO_GOOGLE_CLIENT_SECRET={args.google_client_secret}')
     run_steps(commands, root, build.parent, env,
               creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
     print('Completed requested build steps.', flush=True)
@@ -116,6 +120,10 @@ def linux_build_through_wsl(parser, args, root):
         command.append('--test')
     if args.quiet:
         command.append('--quiet')
+    if args.google_client_id:
+        command += ['--google-client-id', args.google_client_id]
+    if args.google_client_secret:
+        command += ['--google-client-secret', args.google_client_secret]
     print('Linux build in WSL...', flush=True)
     result = subprocess.run(command, cwd=root)
     if result.returncode:
@@ -187,6 +195,10 @@ def linux_build(parser, args, root):
                   f'-DOPENSHAO_RECOMP_SDK={sdk}', f'-DOPENSHAO_GAME_XBE={xbe}',
                   '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_CXX_FLAGS_RELEASE=-O1', '-DCMAKE_C_FLAGS_RELEASE=-O1',
                   '-DOPENSHAO_GENERATED_OPT=-O1'], 'configure-linux.log')]
+    if args.google_client_id:
+        commands[0][0].append(f'-DOPENSHAO_GOOGLE_CLIENT_ID={args.google_client_id}')
+    if args.google_client_secret:
+        commands[0][0].append(f'-DOPENSHAO_GOOGLE_CLIENT_SECRET={args.google_client_secret}')
     if not args.configure_only:
         commands.append((['cmake', '--build', str(build), '--parallel', str(args.jobs)], 'build-linux.log'))
     if args.test and not args.configure_only:
@@ -220,6 +232,10 @@ def main():
     parser.add_argument('--linux', action='store_true', help='Windows: also build the Linux package inside WSL')
     parser.add_argument('--wsl-distro', help='WSL distribution for --linux (default: the WSL default)')
     parser.add_argument('--quiet', action='store_true', help='Write each step\'s output only to its log')
+    parser.add_argument('--google-client-id', default='', help='Public Google OAuth desktop client id for save sync')
+    parser.add_argument('--google-client-secret',
+                        default=os.environ.get('OPENSHAO_GOOGLE_CLIENT_SECRET', ''),
+                        help='Google OAuth installed-app secret for save sync; keep it out of source')
     args = parser.parse_args()
     global QUIET
     QUIET = args.quiet

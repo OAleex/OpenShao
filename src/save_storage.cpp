@@ -10,15 +10,16 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <unistd.h>
-#include <chrono>
 #include "data_home.h"
 #endif
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cwctype>
 #include <fstream>
 #include <mutex>
+#include <thread>
 #include <vector>
 #include "save_storage.h"
 
@@ -194,13 +195,24 @@ fs::path SavedGamesRoot(std::string& error, bool create) {
 DirectoryLock::~DirectoryLock() {
     if (handle_) { const int fd = int(reinterpret_cast<intptr_t>(handle_)) - 1; flock(fd, LOCK_UN); close(fd); }
 }
-bool DirectoryLock::Acquire(const fs::path& root, std::string& error, bool* in_use) {
+bool DirectoryLock::Acquire(const fs::path& root, std::string& error, bool* in_use, std::chrono::milliseconds timeout) {
     const int fd = open((root / ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        if (in_use) *in_use = fd >= 0 && errno == EWOULDBLOCK;
-        if (fd >= 0) close(fd);
+    if (fd < 0) {
+        if (in_use) *in_use = false;
         error = "cannot lock save directory; another game may be using it (errno " + std::to_string(errno) + ")";
         return false;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const int code = errno;
+        const bool busy = code == EWOULDBLOCK;
+        if (!busy || std::chrono::steady_clock::now() >= deadline) {
+            if (in_use) *in_use = busy;
+            close(fd);
+            error = "cannot lock save directory; another game may be using it (errno " + std::to_string(code) + ")";
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     handle_ = reinterpret_cast<void*>(intptr_t(fd) + 1); return true;
 }
@@ -213,15 +225,20 @@ fs::path SavedGamesRoot(std::string& error, bool create) {
     fs::path out(path); CoTaskMemFree(path); return out / L"OpenShao";
 }
 DirectoryLock::~DirectoryLock() { if (handle_) CloseHandle(handle_); }
-bool DirectoryLock::Acquire(const fs::path& root, std::string& error, bool* in_use) {
-    HANDLE h = CreateFileW((root / ".lock").c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
+bool DirectoryLock::Acquire(const fs::path& root, std::string& error, bool* in_use, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        HANDLE h = CreateFileW((root / ".lock").c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE) { handle_ = h; return true; }
         const DWORD code = GetLastError();
-        if (in_use) *in_use = code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION;
-        error = "cannot lock save directory; another game may be using it (Windows error " + std::to_string(code) + ")";
-        return false;
+        const bool busy = code == ERROR_SHARING_VIOLATION || code == ERROR_LOCK_VIOLATION;
+        if (!busy || std::chrono::steady_clock::now() >= deadline) {
+            if (in_use) *in_use = busy;
+            error = "cannot lock save directory; another game may be using it (Windows error " + std::to_string(code) + ")";
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    handle_ = h; return true;
 }
 #endif
 }

@@ -294,6 +294,29 @@ def main():
                 'The Discord switch must preserve other preferences'
             saved = settings.read_bytes()
 
+            # The Files page exposes the sync controls without contacting Google when signed out.
+            launcher = Launcher(exe, ['--configure', '--data-dir', data], root, 'sync', desktop)
+            state = launcher.wait(lambda s: s['page'] == 'play', 'The launcher must open for sync')
+            assert state['sync_signed_in'] is False and state['sync_account'] == ''
+            assert state['sync_state'] == 'signed_out' and state['sync_auto'] is False
+            launcher.send('page files', 'sync-dialog')
+            launcher.wait(lambda s: s['page'] == 'files' and s['sync_dialog'] is True,
+                          'Sync must open the sign-in dialog')
+            launcher.send('sync-auto on')
+            launcher.wait(lambda s: s['sync_auto'] is True, 'The automatic preference must be visible')
+            assert tomllib.loads(settings.read_text())['sync']['automatic'] is True
+            launcher.send('sync-auto off')
+            launcher.wait(lambda s: s['sync_auto'] is False, 'The automatic preference can be turned off')
+            launcher.send('sync-now')
+            launcher.wait(lambda s: s['sync_dialog'] is True and s['sync_state'] == 'signed_out',
+                          'Sync while signed out must ask for sign-in')
+            launcher.send('close')
+            assert launcher.exit_code() == 0
+            config = tomllib.loads(settings.read_text())
+            assert config['sync']['automatic'] is False, 'The sync preference must be saved and preserved'
+            assert config['launcher']['check_updates'] is False and config['custom_key'] == 'preserve'
+            saved = settings.read_bytes()
+
             # A local package installs directly from its file and asks before removal.
             if args.game:
                 game = root / 'original-game'

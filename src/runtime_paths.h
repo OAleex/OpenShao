@@ -1,10 +1,13 @@
 #pragma once
+#include <chrono>
 #include <filesystem>
 #include <string>
 
 namespace openshao::paths {
+// lock_timeout lets a replacement process wait for the exiting session to release the data folder.
 bool Initialize(const std::filesystem::path& executable, bool isolated,
-                const std::filesystem::path& requested, std::string& error, bool read_only = false);
+                const std::filesystem::path& requested, std::string& error, bool read_only = false,
+                std::chrono::milliseconds lock_timeout = std::chrono::milliseconds(0));
 const std::filesystem::path& Root();
 std::filesystem::path Config();
 std::filesystem::path Logs();
