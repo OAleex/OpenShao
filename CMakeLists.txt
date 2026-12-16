@@ -15,6 +15,8 @@ endif()
 set(OPENSHAO_RECOMP_SDK "${CMAKE_CURRENT_SOURCE_DIR}/third_party/XboxXBERecomp" CACHE PATH "Pinned XboxXBERecomp checkout")
 set(OPENSHAO_GAME_XBE "" CACHE FILEPATH "External original default.xbe (read only)")
 set(OPENSHAO_GENERATED_OPT "-O1" CACHE STRING "Generated-code optimization for native playback")
+set(OPENSHAO_GOOGLE_CLIENT_ID "" CACHE STRING "Public Google OAuth desktop client id for save sync")
+set(OPENSHAO_GOOGLE_CLIENT_SECRET "" CACHE STRING "Google OAuth installed-app secret for save sync; never committed")
 if(NOT EXISTS "${OPENSHAO_GAME_XBE}")
     message(FATAL_ERROR "Set OPENSHAO_GAME_XBE to the original external default.xbe")
 endif()
@@ -74,6 +76,57 @@ if(WIN32)
     target_link_libraries(openshao_support PUBLIC shell32 ole32 advapi32 uuid user32 dbghelp)
 else()
     target_link_libraries(openshao_support PUBLIC SDL3::SDL3-static)
+endif()
+set(OPENSHAO_SYNC_HTTP_SOURCE src/sync/adapters/http_transport_curl.cpp)
+set(OPENSHAO_SYNC_VAULT_SOURCE src/sync/adapters/credential_vault_libsecret.cpp)
+set(OPENSHAO_SYNC_BROWSER_SOURCE src/sync/adapters/browser_linux.cpp)
+if(WIN32)
+    set(OPENSHAO_SYNC_HTTP_SOURCE src/sync/adapters/http_transport_winhttp.cpp)
+    set(OPENSHAO_SYNC_VAULT_SOURCE src/sync/adapters/credential_vault_wincred.cpp)
+    set(OPENSHAO_SYNC_BROWSER_SOURCE src/sync/adapters/browser_win32.cpp)
+endif()
+add_library(openshao_sync STATIC
+    src/sync/domain/bundle.cpp
+    src/sync/adapters/browser.h
+    ${OPENSHAO_SYNC_BROWSER_SOURCE}
+    src/sync/adapters/file_save_store.cpp
+    src/sync/adapters/file_save_store_factory.cpp
+    ${OPENSHAO_SYNC_HTTP_SOURCE}
+    src/sync/adapters/google_drive_client.cpp
+    ${OPENSHAO_SYNC_VAULT_SOURCE}
+    src/sync/domain/manifest_json.cpp
+    src/sync/adapters/state.cpp
+    src/sync/application/login_service.cpp
+    src/sync/application/oauth_config.cpp
+    src/sync/application/oauth_session.cpp
+    src/sync/application/sync_service.cpp
+    src/sync/application/sync_controller.cpp
+    src/sync/sync_runtime.cpp
+    src/sync/domain/base64url.cpp
+    src/sync/domain/browser_url.cpp
+    src/sync/domain/checksum.cpp
+    src/sync/domain/clock.cpp
+    src/sync/domain/ids.cpp
+    src/sync/domain/manifest.cpp
+    src/sync/domain/path.cpp
+    src/sync/domain/random.cpp
+    src/sync/domain/snapshot.cpp
+    src/sync/domain/types.cpp
+    src/sync/domain/url.cpp
+    src/sync/platform/loopback_server.cpp
+    src/mods/json.cpp
+    src/mods/sha256.cpp)
+target_include_directories(openshao_sync PUBLIC src)
+# Compiles sha256.cpp directly so the domain never reaches the network stack.
+target_link_libraries(openshao_sync PUBLIC openshao_storage PRIVATE miniz)
+target_compile_definitions(openshao_sync PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(openshao_sync PRIVATE
+    OPENSHAO_GOOGLE_CLIENT_ID="${OPENSHAO_GOOGLE_CLIENT_ID}"
+    OPENSHAO_GOOGLE_CLIENT_SECRET="${OPENSHAO_GOOGLE_CLIENT_SECRET}")
+if(WIN32)
+    target_link_libraries(openshao_sync PUBLIC bcrypt ws2_32 winhttp shell32)
+else()
+    target_link_libraries(openshao_sync PRIVATE ${CMAKE_DL_LIBS})
 endif()
 execute_process(COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_recomp_runtime.py" --sdk "${OPENSHAO_RECOMP_SDK}" --out "${HOST_ADAPTED}" ${OPENSHAO_SHADOW_ADAPT_ARGS} COMMAND_ERROR_IS_FATAL ANY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_recomp_runtime.py" "${CMAKE_CURRENT_SOURCE_DIR}/tools/prepare_shadow_diagnostics.py"
@@ -359,7 +412,7 @@ target_compile_definitions(OpenShao PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARN
 set_source_files_properties("${HOST_ADAPTED}/main.cpp" PROPERTIES COMPILE_DEFINITIONS "OPENSHAO_RECOMP_VERSION=\"${PROJECT_VERSION}\"")
 target_compile_options(OpenShao PRIVATE -fno-strict-aliasing -march=x86-64-v2)
 target_link_options(OpenShao PRIVATE -fuse-ld=lld -g "LINKER:/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest")
-target_link_libraries(OpenShao PRIVATE openshao_discord openshao_support openshao_mods miniz tomlplusplus::tomlplusplus $<LINK_ONLY:SDL3::SDL3-static> d3d12 dxgi dxguid d3dcompiler xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32 shell32 uuid comctl32)
+target_link_libraries(OpenShao PRIVATE openshao_discord openshao_support openshao_sync openshao_mods miniz tomlplusplus::tomlplusplus $<LINK_ONLY:SDL3::SDL3-static> d3d12 dxgi dxguid d3dcompiler xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32 shell32 uuid comctl32)
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/Vulkan.cmake")
 # The static-code ABI wrapper must precede the SDK headers for every host target.
 include_directories(BEFORE "${CMAKE_CURRENT_SOURCE_DIR}/src/sdk_compat")
@@ -471,6 +524,72 @@ target_compile_definitions(recomp_save_storage_test PRIVATE _CRT_SECURE_NO_WARNI
 target_link_options(recomp_save_storage_test PRIVATE -fuse-ld=lld)
 target_link_libraries(recomp_save_storage_test PRIVATE shell32 ole32 uuid)
 add_test(NAME recomp_save_storage COMMAND recomp_save_storage_test)
+add_executable(recomp_sync_domain_test tests/sync_domain_test.cpp)
+target_include_directories(recomp_sync_domain_test PRIVATE src)
+target_compile_definitions(recomp_sync_domain_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_link_options(recomp_sync_domain_test PRIVATE -fuse-ld=lld)
+target_link_libraries(recomp_sync_domain_test PRIVATE openshao_sync)
+add_test(NAME recomp_sync_domain COMMAND recomp_sync_domain_test)
+add_executable(recomp_sync_bundle_test tests/sync_bundle_test.cpp)
+target_include_directories(recomp_sync_bundle_test PRIVATE src)
+target_compile_definitions(recomp_sync_bundle_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_link_options(recomp_sync_bundle_test PRIVATE -fuse-ld=lld)
+target_link_libraries(recomp_sync_bundle_test PRIVATE openshao_sync miniz)
+add_test(NAME recomp_sync_bundle COMMAND recomp_sync_bundle_test)
+add_executable(recomp_sync_adapter_test tests/sync_adapter_test.cpp)
+target_include_directories(recomp_sync_adapter_test PRIVATE src)
+target_compile_definitions(recomp_sync_adapter_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_link_options(recomp_sync_adapter_test PRIVATE -fuse-ld=lld)
+target_link_libraries(recomp_sync_adapter_test PRIVATE openshao_sync)
+add_test(NAME recomp_sync_adapters COMMAND recomp_sync_adapter_test)
+add_executable(recomp_sync_save_store_test tests/sync_save_store_test.cpp)
+target_include_directories(recomp_sync_save_store_test PRIVATE src)
+target_compile_definitions(recomp_sync_save_store_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_link_options(recomp_sync_save_store_test PRIVATE -fuse-ld=lld)
+target_link_libraries(recomp_sync_save_store_test PRIVATE openshao_sync)
+add_test(NAME recomp_sync_save_store COMMAND recomp_sync_save_store_test)
+add_executable(recomp_sync_oauth_test tests/sync_oauth_test.cpp)
+target_include_directories(recomp_sync_oauth_test PRIVATE src)
+target_compile_definitions(recomp_sync_oauth_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_link_options(recomp_sync_oauth_test PRIVATE -fuse-ld=lld)
+target_link_libraries(recomp_sync_oauth_test PRIVATE openshao_sync)
+add_test(NAME recomp_sync_oauth COMMAND recomp_sync_oauth_test)
+add_executable(recomp_sync_loopback_test tests/sync_loopback_test.cpp)
+target_include_directories(recomp_sync_loopback_test PRIVATE src)
+target_compile_definitions(recomp_sync_loopback_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_link_options(recomp_sync_loopback_test PRIVATE -fuse-ld=lld)
+target_link_libraries(recomp_sync_loopback_test PRIVATE openshao_sync)
+add_test(NAME recomp_sync_loopback COMMAND recomp_sync_loopback_test)
+add_executable(recomp_sync_http_test tests/sync_http_test.cpp)
+target_include_directories(recomp_sync_http_test PRIVATE src)
+target_compile_definitions(recomp_sync_http_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_link_options(recomp_sync_http_test PRIVATE -fuse-ld=lld)
+target_link_libraries(recomp_sync_http_test PRIVATE openshao_sync)
+add_test(NAME recomp_sync_http COMMAND recomp_sync_http_test)
+add_executable(recomp_sync_drive_test tests/sync_drive_test.cpp)
+target_include_directories(recomp_sync_drive_test PRIVATE src)
+target_compile_definitions(recomp_sync_drive_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_link_options(recomp_sync_drive_test PRIVATE -fuse-ld=lld)
+target_link_libraries(recomp_sync_drive_test PRIVATE openshao_sync)
+add_test(NAME recomp_sync_drive COMMAND recomp_sync_drive_test)
+add_executable(recomp_sync_service_test tests/sync_service_test.cpp)
+target_include_directories(recomp_sync_service_test PRIVATE src)
+target_compile_definitions(recomp_sync_service_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_link_options(recomp_sync_service_test PRIVATE -fuse-ld=lld)
+target_link_libraries(recomp_sync_service_test PRIVATE openshao_sync miniz)
+add_test(NAME recomp_sync_service COMMAND recomp_sync_service_test)
+add_executable(recomp_sync_login_test tests/sync_login_test.cpp)
+target_include_directories(recomp_sync_login_test PRIVATE src)
+target_compile_definitions(recomp_sync_login_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_link_options(recomp_sync_login_test PRIVATE -fuse-ld=lld)
+target_link_libraries(recomp_sync_login_test PRIVATE openshao_sync)
+add_test(NAME recomp_sync_login COMMAND recomp_sync_login_test)
+add_executable(recomp_sync_controller_test tests/sync_controller_test.cpp)
+target_include_directories(recomp_sync_controller_test PRIVATE src tests)
+target_compile_definitions(recomp_sync_controller_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX)
+target_link_options(recomp_sync_controller_test PRIVATE -fuse-ld=lld)
+target_link_libraries(recomp_sync_controller_test PRIVATE openshao_sync miniz)
+add_test(NAME recomp_sync_controller COMMAND recomp_sync_controller_test)
 add_executable(recomp_saved_games_path_test tests/recomp_saved_games_path_test.cpp)
 target_include_directories(recomp_saved_games_path_test PRIVATE src)
 target_compile_definitions(recomp_saved_games_path_test PRIVATE _CRT_SECURE_NO_WARNINGS)

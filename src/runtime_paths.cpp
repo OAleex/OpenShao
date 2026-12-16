@@ -13,6 +13,7 @@
 #endif
 #include <sstream>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <toml++/toml.hpp>
 #include "runtime_paths.h"
@@ -65,7 +66,8 @@ std::string AdoptPreviousName(const fs::path& parent, bool keep) {
     return warning;
 }
 }
-bool Initialize(const fs::path& executable, bool isolated, const fs::path& requested, std::string& error, bool read_only) {
+bool Initialize(const fs::path& executable, bool isolated, const fs::path& requested, std::string& error, bool read_only,
+                std::chrono::milliseconds lock_timeout) {
     try {
         executable_directory = fs::absolute(executable);
         isolated_run = isolated;
@@ -106,7 +108,7 @@ bool Initialize(const fs::path& executable, bool isolated, const fs::path& reque
         for (const auto& directory : {root, Logs(), Cache(), Crashes()}) fs::create_directories(directory);
         if (!isolated) {
             data_lock = std::make_unique<storage::DirectoryLock>();
-            if (!data_lock->Acquire(root, error, &data_in_use)) { data_lock.reset(); return false; }
+            if (!data_lock->Acquire(root, error, &data_in_use, lock_timeout)) { data_lock.reset(); return false; }
         }
         return true;
     } catch (const std::exception& exception) {

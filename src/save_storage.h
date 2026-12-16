@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <string>
@@ -21,6 +22,8 @@ public:
     DirectoryLock& operator=(const DirectoryLock&) = delete;
     ~DirectoryLock();
     // `in_use` reports that another process holds the lock, as opposed to a folder that cannot be opened.
-    bool Acquire(const std::filesystem::path& root, std::string& error, bool* in_use = nullptr);
+    // `timeout` lets a replacement process wait for the exiting session to release the folder.
+    bool Acquire(const std::filesystem::path& root, std::string& error, bool* in_use = nullptr,
+                 std::chrono::milliseconds timeout = std::chrono::milliseconds(0));
 };
 }

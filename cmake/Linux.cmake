@@ -46,7 +46,7 @@ set_source_files_properties(src/linux/linux_main.cpp PROPERTIES COMPILE_DEFINITI
 target_compile_options(OpenShao PRIVATE -fno-strict-aliasing -march=x86-64-v2)
 # libstdc++ and libgcc go into the executable: the player's distribution only has to supply glibc
 target_link_options(OpenShao PRIVATE -fuse-ld=lld -static-libstdc++ -static-libgcc)
-target_link_libraries(OpenShao PRIVATE openshao_discord openshao_support openshao_mods miniz tomlplusplus::tomlplusplus SDL3::SDL3-static Threads::Threads
+target_link_libraries(OpenShao PRIVATE openshao_discord openshao_support openshao_sync openshao_mods miniz tomlplusplus::tomlplusplus SDL3::SDL3-static Threads::Threads
     Vulkan::Headers glslang::glslang glslang::glslang-default-resource-limits ${CMAKE_DL_LIBS})
 
 enable_testing()
@@ -76,6 +76,17 @@ target_include_directories(launcher_text_test PRIVATE "${GEN}")
 openshao_linux_test(recomp_pause_recomp_model SOURCES tests/recomp_pause_recomp_model_test.cpp src/pause_recomp.cpp src/menu_text.cpp src/mods/json.cpp src/save_pages_book.cpp LIBS tomlplusplus::tomlplusplus)
 target_include_directories(recomp_pause_recomp_model_test PRIVATE "${GEN}")
 openshao_linux_test(recomp_mouse SOURCES tests/recomp_mouse_test.cpp src/mouse_state.cpp)
+openshao_linux_test(recomp_sync_domain SOURCES tests/sync_domain_test.cpp LIBS openshao_sync)
+openshao_linux_test(recomp_sync_bundle SOURCES tests/sync_bundle_test.cpp LIBS openshao_sync miniz)
+openshao_linux_test(recomp_sync_adapters SOURCES tests/sync_adapter_test.cpp LIBS openshao_sync)
+openshao_linux_test(recomp_sync_save_store SOURCES tests/sync_save_store_test.cpp LIBS openshao_sync)
+openshao_linux_test(recomp_sync_oauth SOURCES tests/sync_oauth_test.cpp LIBS openshao_sync)
+openshao_linux_test(recomp_sync_loopback SOURCES tests/sync_loopback_test.cpp LIBS openshao_sync)
+openshao_linux_test(recomp_sync_http SOURCES tests/sync_http_test.cpp LIBS openshao_sync ${CMAKE_DL_LIBS})
+openshao_linux_test(recomp_sync_drive SOURCES tests/sync_drive_test.cpp LIBS openshao_sync)
+openshao_linux_test(recomp_sync_service SOURCES tests/sync_service_test.cpp LIBS openshao_sync miniz)
+openshao_linux_test(recomp_sync_login SOURCES tests/sync_login_test.cpp LIBS openshao_sync)
+openshao_linux_test(recomp_sync_controller SOURCES tests/sync_controller_test.cpp LIBS openshao_sync miniz)
 openshao_linux_test(recomp_sfd_lock SOURCES tests/recomp_sfd_lock_test.cpp)
 openshao_linux_test(recomp_vblank SOURCES tests/recomp_vblank_test.cpp)
 openshao_linux_test(recomp_input_mode SOURCES tests/recomp_input_mode_test.cpp)

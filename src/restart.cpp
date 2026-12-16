@@ -7,6 +7,7 @@
 #include "core/log.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #ifdef _WIN32
 #define NOMINMAX
@@ -78,7 +79,8 @@ bool ContinueStartup(std::string& error) {
         if(!ready)return false;
         options.restart_parent=0;options.restart_language.clear();
         // The old process has exited: acquire the data lock and read the newly committed complete draft.
-        if(!paths::Initialize(app::ExeDir(),options.background,options.data_dir,error))return false;
+        // Its locks can outlive the observed parent change by a few milliseconds, so wait briefly.
+        if(!paths::Initialize(app::ExeDir(),options.background,options.data_dir,error,false,std::chrono::seconds(5)))return false;
         app::Load();LOGR("Language restart: previous session exited; settings reloaded");
     }
     BeginResume(options.resume_main_menu);return true;
