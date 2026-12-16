@@ -3,6 +3,7 @@
 #include "sync/domain/checksum.h"
 #include "sync/domain/snapshot.h"
 #include "support/fake_ports.h"
+#include <atomic>
 #include <iostream>
 #include <span>
 #include <string>
@@ -254,6 +255,25 @@ int main() {
         Check(outcome.status == SyncStatus::Error && outcome.error.code == SyncErrorCode::Offline &&
                   state.baseSnapshotId.empty(),
               "a failed snapshot upload keeps the previous sync base");
+    }
+
+    {
+        testing::FakeSaveStore store;
+        testing::FakeDriveGateway drive;
+        testing::FakeClock clock;
+        CountingRandom random;
+        SyncState state = NewState(kDeviceA);
+        std::atomic<bool> cancel{false};
+        drive.failSnapshotCreate = true;
+        // The transport aborts the request, which the drive reports as a failure.
+        drive.onSnapshotCreate = [&] { cancel = true; };
+        Put(store, "E/UDATA/a.dat", "alpha");
+
+        SyncService service(store, drive, clock, random, state);
+        service.SetCancelFlag(&cancel);
+        const SyncOutcome outcome = service.Run();
+        Check(outcome.status == SyncStatus::Error && outcome.error.code == SyncErrorCode::Cancelled,
+              "an aborted request reports cancellation instead of a network error");
     }
 
     if (failures)

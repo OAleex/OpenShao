@@ -1,6 +1,7 @@
 #include "http_transport.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -68,7 +69,10 @@ void ParseRawHeaders(const std::string& raw, std::vector<HttpHeader>& headers) {
 
 class WinHttpTransport final : public HttpTransport {
 public:
+    void SetCancelFlag(const std::atomic<bool>* cancel) override { cancel_ = cancel; }
+
     HttpResponse Send(const HttpRequest& request) override {
+        if (Cancelled()) throw std::runtime_error("the sync was cancelled");
         if (!request.url.starts_with("https://") ||
             request.url.find_first_of("\r\n") != std::string::npos)
             throw std::runtime_error("only HTTPS requests are supported");
@@ -100,7 +104,8 @@ public:
                                          WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE));
         if (!handle) throw std::runtime_error("cannot create the HTTPS request");
 
-        DWORD redirects = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+        DWORD redirects = request.followRedirects ? WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
+                                                  : WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         WinHttpSetOption(handle.get(), WINHTTP_OPTION_REDIRECT_POLICY, &redirects,
                          sizeof(redirects));
 
@@ -114,6 +119,7 @@ public:
                                 bodySize, 0) ||
             !WinHttpReceiveResponse(handle.get(), nullptr))
             throw std::runtime_error("the HTTPS request failed");
+        if (Cancelled()) throw std::runtime_error("the sync was cancelled");
 
         HttpResponse response;
         DWORD status = 0, statusSize = sizeof(status);
@@ -137,6 +143,7 @@ public:
 
         std::array<char, 65536> buffer;
         while (true) {
+            if (Cancelled()) throw std::runtime_error("the sync was cancelled");
             DWORD got = 0;
             if (!WinHttpReadData(handle.get(), buffer.data(), DWORD(buffer.size()), &got))
                 throw std::runtime_error("the HTTPS response was interrupted");
@@ -149,6 +156,10 @@ public:
     }
 
 private:
+    bool Cancelled() const { return cancel_ && cancel_->load(std::memory_order_relaxed); }
+
+    const std::atomic<bool>* cancel_ = nullptr;
+
     struct Handle {
         HINTERNET handle = nullptr;
         explicit Handle(HINTERNET value) : handle(value) {}

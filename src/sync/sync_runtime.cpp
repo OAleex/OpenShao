@@ -36,6 +36,28 @@ std::unique_ptr<SyncRuntime> SyncRuntime::Create(
     std::filesystem::path saveRoot, std::filesystem::path statePath,
     SyncController::AutomaticReader readAutomatic,
     SyncController::AutomaticWriter writeAutomatic) {
+    const OAuthConfig defaults = DefaultOAuthConfig();
+    return Build(std::move(saveRoot), std::move(statePath), std::move(readAutomatic),
+                 std::move(writeAutomatic), defaults.clientId, defaults.clientSecret);
+}
+
+std::unique_ptr<SyncRuntime> SyncRuntime::CreateWithCredentials(
+    std::filesystem::path saveRoot, std::filesystem::path statePath,
+    SyncController::AutomaticReader readAutomatic,
+    SyncController::AutomaticWriter writeAutomatic, std::string clientId,
+    std::string clientSecret) {
+    return Build(std::move(saveRoot), std::move(statePath), std::move(readAutomatic),
+                 std::move(writeAutomatic), std::move(clientId), std::move(clientSecret));
+}
+
+std::unique_ptr<SyncRuntime> SyncRuntime::Build(
+    std::filesystem::path saveRoot, std::filesystem::path statePath,
+    SyncController::AutomaticReader readAutomatic,
+    SyncController::AutomaticWriter writeAutomatic, std::string clientId,
+    std::string clientSecret) {
+    OAuthConfig config;
+    config.clientId = std::move(clientId);
+    config.clientSecret = std::move(clientSecret);
     auto runtime = std::unique_ptr<SyncRuntime>(new SyncRuntime());
     Impl& impl = *runtime->impl_;
     impl.http = MakeHttpTransport();
@@ -45,14 +67,15 @@ std::unique_ptr<SyncRuntime> SyncRuntime::Create(
     impl.clock = std::make_unique<SystemClock>();
     impl.random = std::make_unique<SystemRandomSource>();
     impl.oauth = std::make_unique<OAuthSession>(*impl.http, *impl.clock, *impl.vault,
-                                                DefaultOAuthConfig());
+                                                std::move(config));
     impl.login = std::make_unique<LoginService>(*impl.oauth, *impl.browser, *impl.listener,
                                                 *impl.random);
     impl.drive = std::make_unique<GoogleDriveClient>(*impl.oauth);
     impl.stores = std::make_unique<FileSaveStoreFactory>(std::move(saveRoot));
     impl.controller = std::make_unique<SyncController>(
         *impl.oauth, *impl.login, *impl.drive, *impl.stores, *impl.clock, *impl.random,
-        std::move(statePath), std::move(readAutomatic), std::move(writeAutomatic));
+        std::move(statePath), std::move(readAutomatic), std::move(writeAutomatic),
+        impl.http.get());
     return runtime;
 }
 

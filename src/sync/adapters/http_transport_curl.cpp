@@ -1,4 +1,5 @@
 #include "http_transport.h"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <dlfcn.h>
@@ -39,7 +40,11 @@ constexpr int kOptLowSpeedLimit = 19;
 constexpr int kOptLowSpeedTime = 20;
 constexpr int kOptSslVerifyPeer = 64;
 constexpr int kOptSslVerifyHost = 81;
+constexpr int kOptNoProgress = 43;
+constexpr int kOptXferInfoData = 10057;
+constexpr int kOptXferInfoFunction = 20219;
 constexpr int kInfoResponseCode = 0x200002;
+constexpr int kAbortedByCallback = 42;
 constexpr long kProtoHttps = 2;
 constexpr long kVerifyHost = 2;
 constexpr const char* kHttpsScheme = "https";
@@ -87,6 +92,13 @@ struct Transfer {
     bool tooLarge = false;
 };
 
+// Returning non-zero aborts the transfer, which is how a launcher Cancel stops
+// a stalled request instead of waiting for the network timeout.
+int Progress(void* user, CurlOffT, CurlOffT, CurlOffT, CurlOffT) {
+    const auto* cancel = static_cast<const std::atomic<bool>*>(user);
+    return cancel && cancel->load(std::memory_order_relaxed) ? 1 : 0;
+}
+
 std::size_t Receive(char* bytes, std::size_t size, std::size_t count, void* user) {
     if (count && size > SIZE_MAX / count) return 0;
     auto& transfer = *static_cast<Transfer*>(user);
@@ -124,6 +136,8 @@ std::size_t ReceiveHeader(char* bytes, std::size_t size, std::size_t count, void
 
 class CurlTransport final : public HttpTransport {
 public:
+    void SetCancelFlag(const std::atomic<bool>* cancel) override { cancel_ = cancel; }
+
     HttpResponse Send(const HttpRequest& request) override {
         if (!request.url.starts_with("https://") ||
             request.url.find_first_of("\r\n") != std::string::npos)
@@ -182,7 +196,7 @@ public:
         set(kOptWriteData, &transfer);
         set(kOptHeaderFunction, &ReceiveHeader);
         set(kOptHeaderData, &transfer);
-        set(kOptFollowLocation, 1L);
+        set(kOptFollowLocation, request.followRedirects ? 1L : 0L);
         set(kOptMaxRedirs, 5L);
         set(kOptNoSignal, 1L);
         restrictProtocols(kOptProtocolsStr, kOptProtocols);
@@ -192,6 +206,11 @@ public:
         set(kOptLowSpeedTime, 120L);
         set(kOptSslVerifyPeer, 1L);
         set(kOptSslVerifyHost, kVerifyHost);
+        if (cancel_) {
+            set(kOptNoProgress, 0L);
+            set(kOptXferInfoFunction, &Progress);
+            set(kOptXferInfoData, static_cast<void*>(const_cast<std::atomic<bool>*>(cancel_)));
+        }
         if (!body.empty()) {
             set(kOptPostFields, body.c_str());
             set(kOptPostFieldsSizeLarge, bodySizeLarge);
@@ -211,9 +230,14 @@ public:
 
         if (transfer.tooLarge) throw std::runtime_error("the HTTPS response is too large");
         if (status != 0)
-            throw std::runtime_error(std::string("HTTPS request failed: ") + api.strerror(status));
+            throw std::runtime_error(status == kAbortedByCallback
+                                         ? "the sync was cancelled"
+                                         : std::string("HTTPS request failed: ") + api.strerror(status));
         return std::move(transfer.response);
     }
+
+private:
+    const std::atomic<bool>* cancel_ = nullptr;
 };
 
 }  // namespace

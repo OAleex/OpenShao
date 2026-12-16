@@ -13,6 +13,7 @@
 #include <imgui.h>
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -74,7 +75,10 @@ fs::path SaveRoot() {
            options.portable_saves ? app::ExeDir() / "hdd" : paths::SaveRoot() / "hdd";
 }
 bool SyncAutomaticEnabled() {
-    try { return Disk()["sync"]["automatic"].value_or(false); } catch (...) { return false; }
+    try {
+        const auto table = Disk();
+        return table["sync"]["automatic"].value_or(false);
+    } catch (...) { return false; }
 }
 bool WriteSyncAutomatic(bool enabled, std::string& error) {
     try {
@@ -84,6 +88,45 @@ bool WriteSyncAutomatic(bool enabled, std::string& error) {
         table.insert_or_assign("sync", sync);
         return Write(paths::Config(), table, error);
     } catch (const std::exception& e) { error = e.what(); return false; }
+}
+struct GoogleKeys { std::string id, secret; };
+GoogleKeys ReadGoogleKeys() {
+    GoogleKeys keys;
+    try {
+        const auto table = Disk();
+        keys.id = table["sync"]["client_id"].value_or(std::string{});
+        keys.secret = table["sync"]["client_secret"].value_or(std::string{});
+    } catch (...) {}
+    return keys;
+}
+bool WriteGoogleKeys(const GoogleKeys& keys, std::string& error) {
+    try {
+        auto table = Disk();
+        auto sync = table["sync"].as_table() ? *table["sync"].as_table() : toml::table{};
+        sync.insert_or_assign("client_id", keys.id);
+        sync.insert_or_assign("client_secret", keys.secret);
+        table.insert_or_assign("sync", sync);
+        return Write(paths::Config(), table, error);
+    } catch (const std::exception& e) { error = e.what(); return false; }
+}
+bool EraseGoogleKeys(std::string& error) {
+    try {
+        auto table = Disk();
+        auto* sync = table["sync"].as_table();
+        // Skip the rewrite when no key was saved, so a cancelled dialog leaves the file untouched.
+        if (!sync || (!sync->contains("client_id") && !sync->contains("client_secret"))) return true;
+        auto updated = *sync;
+        updated.erase("client_id");
+        updated.erase("client_secret");
+        table.insert_or_assign("sync", updated);
+        return Write(paths::Config(), table, error);
+    } catch (const std::exception& e) { error = e.what(); return false; }
+}
+std::string Trimmed(std::string text) {
+    const auto space = [](unsigned char c) { return std::isspace(c) != 0; };
+    while (!text.empty() && space(static_cast<unsigned char>(text.front()))) text.erase(text.begin());
+    while (!text.empty() && space(static_cast<unsigned char>(text.back()))) text.pop_back();
+    return text;
 }
 const char* T(std::string_view key) { return text::C(key); }
 std::string F(std::string_view key, std::initializer_list<std::pair<std::string_view, std::string_view>> values) {
@@ -294,21 +337,173 @@ struct Session {
     footer_layout::CachedCheckPulse cached_check_pulse;
     // The runtime owns every sync adapter, so the launcher only sees the facade.
     std::unique_ptr<sync::SyncRuntime> sync;
+    // Google credentials stay in memory until a sign-in and sync complete.
+    std::string google_client_id, google_client_secret;
+    bool google_configured = false;
+    bool key_dialog = false, key_pending = false, sync_reset = false, key_focus = false;
+    std::string key_input_id, key_input_secret, key_error;
 
-    void InitSync() {
-        sync = sync::SyncRuntime::Create(
+    void CreateSync() {
+        sync.reset();
+        sync = sync::SyncRuntime::CreateWithCredentials(
             SaveRoot(), paths::Root() / "sync-state.json",
             [] { return SyncAutomaticEnabled(); },
-            [](bool enabled, std::string& error) { return WriteSyncAutomatic(enabled, error); });
-        sync->Initialize();
+            [](bool enabled, std::string& error) { return WriteSyncAutomatic(enabled, error); },
+            google_client_id, google_client_secret);
+        // Without keys the runtime has no identity, so it stays signed out.
+        if (google_configured) sync->Initialize();
+    }
+
+    void InitSync() {
+        const auto keys = ReadGoogleKeys();
+        google_client_id = keys.id;
+        google_client_secret = keys.secret;
+        google_configured = !keys.id.empty() && !keys.secret.empty();
+        CreateSync();
+    }
+
+    void OpenKeyDialog() {
+        if (sync) sync->CloseDialog();
+        key_dialog = true;
+        key_focus = true;
+        key_input_id.clear();
+        key_input_secret.clear();
+        key_error.clear();
+    }
+
+    void CloseKeyDialog() {
+        key_dialog = false;
+        key_focus = false;
+        key_input_id.clear();
+        key_input_secret.clear();
+        key_error.clear();
+    }
+
+    // The Sync button prompts for keys, signs in when needed and otherwise syncs.
+    void SyncClicked() {
+        if (!sync || sync->Busy()) return;
+        if (!google_configured) { OpenKeyDialog(); return; }
+        if (!sync->SignedIn()) sync->SignIn();
+        else sync->SyncNow();
+    }
+
+    void SubmitKeys() {
+        if (!sync || sync->Busy() || key_pending) return;
+        GoogleKeys keys{Trimmed(key_input_id), Trimmed(key_input_secret)};
+        if (keys.id.empty() || keys.secret.empty()) { key_error = T("sync.keys_required"); return; }
+        google_client_id = keys.id;
+        google_client_secret = keys.secret;
+        google_configured = true;
+        key_pending = true;
+        key_error.clear();
+        key_dialog = false;
+        sync_reset = false;
+        CreateSync();
+        sync->SignIn();
+    }
+
+    // The entered keys reach disk only after the sign-in and sync finish without an error.
+    void PollSyncKeys() {
+        if (!sync) return;
+        const auto view = sync->View();
+        if (!view) return;
+        if (key_pending) {
+            if (view->busy) return;
+            if (view->status == sync::SyncStatus::Success ||
+                view->status == sync::SyncStatus::Conflict ||
+                (view->signedIn && view->lastResult == "cancelled")) {
+                key_pending = false;
+                std::string error;
+                if (!WriteGoogleKeys({google_client_id, google_client_secret}, error))
+                    Message(T("sync.keys_save_failed"), error);
+                return;
+            }
+            key_pending = false;
+            if (view->signedIn || !view->messageKey.empty()) {
+                // The translated hint comes first; the diagnostic stays on its own line.
+                std::string detail = T("sync.keys_failed_detail");
+                if (!view->message.empty()) {
+                    detail += '\n';
+                    detail += view->message;
+                }
+                DiscardKeys(std::move(detail), true);
+            } else {
+                DiscardKeys({}, false);
+            }
+            return;
+        }
+        // Saved keys that Google refuses are cleared so the dialog can take corrected ones.
+        if (google_configured && view->signInFailed) {
+            std::string detail = T("sync.keys_failed_detail");
+            if (!view->message.empty()) {
+                detail += '\n';
+                detail += view->message;
+            }
+            DiscardKeys(std::move(detail), true);
+            return;
+        }
+        if (sync_reset && !sync->Busy()) {
+            sync_reset = false;
+            CreateSync();
+        }
+    }
+
+    // Clearing the keys also discards a half-finished sign-in.
+    void DiscardKeys(std::string detail, bool report) {
+        google_client_id.clear();
+        google_client_secret.clear();
+        google_configured = false;
+        key_pending = false;
+        key_input_id.clear();
+        key_input_secret.clear();
+        key_error.clear();
+        std::string error;
+        EraseGoogleKeys(error);
+        if (sync) {
+            sync->CloseDialog();
+            sync->SignOut();
+        }
+        sync_reset = true;
+        OpenKeyDialog();
+        if (report) Message(T("sync.keys_failed_title"), std::move(detail));
+    }
+
+    void SignOutSync() {
+        if (!sync || !google_configured) return;
+        Confirm(T("sync.sign_out_title"), T("sync.sign_out_text"), T("sync.sign_out"),
+                [this] { FinishSignOut(); });
+    }
+
+    void FinishSignOut() {
+        if (!sync) return;
+        sync->SignOut();
+        std::string error;
+        const bool erased = EraseGoogleKeys(error);
+        google_client_id.clear();
+        google_client_secret.clear();
+        google_configured = false;
+        key_pending = false;
+        key_dialog = false;
+        key_input_id.clear();
+        key_input_secret.clear();
+        key_error.clear();
+        // Drop the in-memory credentials once revocation finishes.
+        sync_reset = true;
+        if (!erased) Message(T("sync.message_sign_out_failed"), error);
     }
 
     // A normal exit syncs when enabled; starting the game never waits for it.
     void SyncOnExit() {
-        if (result != 0 || relaunch || !sync) return;
+        if (result != 0 || relaunch || !sync || !google_configured) return;
         if (!sync->Automatic() || !sync->SignedIn()) return;
-        sync->SyncNow();
+        // An automatic run from launcher open may still be in flight; wait for it instead of stacking another.
+        if (!sync->Busy()) sync->SyncNow();
         if (!sync->WaitForIdle(std::chrono::seconds(5))) sync->Cancel();
+    }
+
+    // Sync belongs to the launcher: starting the game stops a running job before the save lock is needed.
+    void StopSyncForGame() {
+        if ((result == 1 || relaunch) && sync) sync->Cancel();
     }
 
     void GenerateReport() {
@@ -558,6 +753,7 @@ struct Session {
     bool Animating() const {
         if (cached_check_pulse.Active(std::chrono::steady_clock::now())) return true;
         if (reveal < 1.f) return true;
+        if (key_dialog) return true;
         if (report_job.valid()) return true;
         if (mods && mods->View().busy) return true;
         if (sync) { const auto view = sync->View(); if (view && view->busy) return true; }
@@ -881,15 +1077,17 @@ void FilesPage(Session& s, const Canvas& parent, float W, float H) {
     row(labels[0], s.source.empty() ? std::string(T("play.no_game")) : files::Utf8(s.source), {T("files.change")});
     if (buttons({{T("files.change"), !busy}}, "##game") == 0) s.ChangeGame();
     y += 60;
-    // Saves row: Move, Open, Sync and the automatic toggle when signed in.
+    // Saves row: Move, Open, Sync, the sign-out button and the automatic toggle.
     {
         const auto sync_view = s.sync ? s.sync->View() : nullptr;
-        const bool signed_in = sync_view && sync_view->signedIn;
+        const bool signed_in = s.google_configured && sync_view && sync_view->signedIn;
         const float move_w = ButtonWidth(c, T("files.move"));
         const float open_w = ButtonWidth(c, T("files.open"));
         const float sync_w = sync_view ? ButtonWidth(c, T("files.sync")) : 0.f;
+        const float sign_out_w = signed_in ? ButtonWidth(c, T("sync.sign_out")) : 0.f;
         const float toggle_w = signed_in ? 50.f : 0.f;
-        const float used = 16.f + move_w + 12 + open_w + 12 + (sync_w > 0 ? sync_w + 12 : 0) + toggle_w;
+        const float used = 16.f + move_w + 12 + open_w + 12 + (sync_w > 0 ? sync_w + 12 : 0) +
+                           (sign_out_w > 0 ? sign_out_w + 12 : 0) + toggle_w;
         const float text_w = std::max(1.f, right - value_x - used);
         c.Rule(48, right, y);
         c.Text(Weight::SemiBold, 20, label_x, y + 25, Rgb(color::Paper), labels[1]);
@@ -911,10 +1109,14 @@ void FilesPage(Session& s, const Canvas& parent, float W, float H) {
         x1 -= open_w + 12;
         if (sync_view) {
             if (Button("##saves-sync", c, x1 - sync_w, y + 16, x1, y + 50, T("files.sync"), false, !sync_view->busy))
-                s.sync->SyncNow();
+                s.SyncClicked();
             x1 -= sync_w + 12;
         }
         if (signed_in) {
+            if (Button("##saves-signout", c, x1 - sign_out_w, y + 16, x1, y + 50,
+                       T("sync.sign_out"), false, !sync_view->busy))
+                s.SignOutSync();
+            x1 -= sign_out_w + 12;
             const auto toggle = Item("##sync-auto", c, x1 - 38, y + 22, x1, y + 44);
             art::Toggle(c, x1 - 38, y + 22, sync_view->automatic, toggle.hovered);
             if (toggle.hovered) ImGui::SetTooltip("%s", T("sync.automatic_detail"));
@@ -1087,6 +1289,85 @@ std::string LastSyncText(const std::string& utc) {
     return out;
 }
 
+int ResizeInput(ImGuiInputTextCallbackData* data) {
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
+        auto* value = static_cast<std::string*>(data->UserData);
+        value->resize(size_t(data->BufTextLen));
+        data->Buf = value->data();
+    }
+    return 0;
+}
+
+void KeyField(const Canvas& c, const char* id, float x, float y, float width, std::string& value,
+              bool secret, bool focus) {
+    c.Rect(x, y, x + width, y + 40, Rgb(color::Ink), 8);
+    c.Outline(x, y, x + width, y + 40, Rgb(focus ? color::Ember : color::Line), 8);
+    ImGui::SetCursorScreenPos(c.P(x + 12, y + 9));
+    ImGui::SetNextItemWidth(c.S(width - 24));
+    const ImVec4 clear(0, 0, 0, 0);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, clear);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, clear);
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, clear);
+    ImGui::PushStyleColor(ImGuiCol_Border, clear);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(Rgb(color::Paper)));
+    ImGui::PushStyleColor(ImGuiCol_TextSelectedBg, ImGui::ColorConvertU32ToFloat4(Rgb(color::Ember, .35f)));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.f);
+    if (focus) ImGui::SetKeyboardFocusHere();
+    int flags = ImGuiInputTextFlags_CallbackResize;
+    if (secret) flags |= ImGuiInputTextFlags_Password;
+    ImGui::InputText(id, value.data(), value.capacity() + 1, flags, ResizeInput, &value);
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(6);
+}
+
+// The launcher asks for its own Google API keys instead of relying on build-time values.
+void SyncKeyDialog(Session& s, const Canvas& c, float W, float H) {
+    const float pad = 28;
+    const float width = std::min(560.f, std::max(480.f, W - 96));
+    const float x0 = (W - width) / 2, inner = width - pad * 2;
+    const auto height_of = [&](const char* text, float size) {
+        return c.Measure(Weight::Regular, size, text, inner).y;
+    };
+    const float title_h = c.Measure(Weight::SemiBold, 22, T("sync.keys_title")).y;
+    const float body_h = height_of(T("sync.keys_body"), 18);
+    const float label_h = c.Measure(Weight::Medium, 17, T("sync.client_id")).y;
+    const float error_h = s.key_error.empty() ? 0.f : height_of(s.key_error.c_str(), 17) + 10.f;
+    const float field_h = label_h + 8 + 40;
+    const float height = pad + title_h + 12 + body_h + 22 + field_h + 16 + field_h + error_h + 24 + 36 + pad;
+    const float y0 = (H - height) / 2;
+    c.Rect(0, 0, W, H, Rgb(0x15171A, 0.62f));
+    c.Rect(x0, y0, x0 + width, y0 + height, Rgb(color::Slate), 14);
+    c.Outline(x0, y0, x0 + width, y0 + height, Rgb(color::Line), 14);
+    float y = y0 + pad;
+    c.Text(Weight::SemiBold, 22, x0 + pad, y, Rgb(color::Paper), T("sync.keys_title"), inner);
+    y += title_h + 12;
+    c.Text(Weight::Regular, 18, x0 + pad, y, Rgb(color::Mist), T("sync.keys_body"), inner);
+    y += body_h + 22;
+    c.Text(Weight::Medium, 17, x0 + pad, y, Rgb(color::Dim), T("sync.client_id"), inner);
+    y += label_h + 8;
+    KeyField(c, "##google-client-id", x0 + pad, y, inner, s.key_input_id, false, s.key_focus);
+    y += 40 + 16;
+    c.Text(Weight::Medium, 17, x0 + pad, y, Rgb(color::Dim), T("sync.client_secret"), inner);
+    y += label_h + 8;
+    KeyField(c, "##google-client-secret", x0 + pad, y, inner, s.key_input_secret, true, false);
+    y += 40 + 10;
+    if (!s.key_error.empty()) {
+        c.Text(Weight::Regular, 17, x0 + pad, y, Rgb(color::Warning), s.key_error.c_str(), inner);
+        y += height_of(s.key_error.c_str(), 17);
+    }
+    s.key_focus = false;
+    const float by = y0 + height - pad - 36;
+    float bx = x0 + width - pad;
+    const float continue_w = ButtonWidth(c, T("sync.keys_continue"), 120);
+    const float cancel_w = ButtonWidth(c, T("common.cancel"), 96);
+    if (Button("Continue##keys", c, bx - continue_w, by, bx, by + 36, T("sync.keys_continue"), true, !s.sync->Busy()))
+        s.SubmitKeys();
+    bx -= continue_w + 12;
+    if (Button("Cancel##keys", c, bx - cancel_w, by, bx, by + 36, T("common.cancel"), false))
+        s.CloseKeyDialog();
+}
+
 void SyncDialog(Session& s, const Canvas& c, float W, float H) {
     const auto view = s.sync ? s.sync->View() : nullptr;
     if (!view) return;
@@ -1207,7 +1488,7 @@ void SyncDialog(Session& s, const Canvas& c, float W, float H) {
     const float by = y0 + height - pad - 36, first = conflict ? by - 48 : by;
     float bx = x0 + width - pad;
     if (signed_out) {
-        if (Button("SignIn##sync", c, bx - sign_in_w, by, bx, by + 36, T("sync.sign_in"), true)) s.sync->SignIn();
+        if (Button("SignIn##sync", c, bx - sign_in_w, by, bx, by + 36, T("sync.sign_in"), true)) s.SyncClicked();
         bx -= sign_in_w + 12;
         if (Button("Cancel##sync", c, bx - cancel_w, by, bx, by + 36, T("sync.cancel"), false)) s.sync->CloseDialog();
     } else if (authorizing) {
@@ -1235,7 +1516,7 @@ void SyncDialog(Session& s, const Canvas& c, float W, float H) {
         const float action_w = retry ? retry_w : sync_now_w;
         if (Button("SyncNow##sync", c, bx - action_w, by, bx, by + 36, action, true)) s.sync->SyncNow();
         bx -= action_w + 12;
-        if (Button("SignOut##sync", c, bx - sign_out_w, by, bx, by + 36, T("sync.sign_out"), false)) s.sync->SignOut();
+        if (Button("SignOut##sync", c, bx - sign_out_w, by, bx, by + 36, T("sync.sign_out"), false)) s.SignOutSync();
         bx -= sign_out_w + 12;
         if (Button("Close##sync", c, bx - close_w, by, bx, by + 36, T("sync.close"), false)) s.sync->CloseDialog();
     }
@@ -1352,6 +1633,7 @@ void LanguagePage(Session& s, const Canvas& c, float W, float H) {
 void Draw(Session& s, float scale) {
     s.PollGame();
     s.PollReport();
+    s.PollSyncKeys();
     const ImGuiViewport* viewport = ImGui::GetMainViewport();
     const float W = viewport->Size.x / scale, H = viewport->Size.y / scale;
     ImGui::SetNextWindowPos(viewport->Pos);
@@ -1363,8 +1645,9 @@ void Draw(Session& s, float scale) {
     art::Background(c, W, H, s.page == Page::Play ? ImVec2(W / 2, 96 + (footer - 96) / 2) : ImVec2(W / 2, -80));
     const auto sync_view = s.sync ? s.sync->View() : nullptr;
     const bool popup_modal = s.popup.has_value();
-    const bool sync_modal = !popup_modal && sync_view && sync_view->dialog;
-    const bool modal = popup_modal || sync_modal;
+    const bool key_modal = !popup_modal && s.key_dialog;
+    const bool sync_modal = !popup_modal && !key_modal && sync_view && sync_view->dialog;
+    const bool modal = popup_modal || key_modal || sync_modal;
     ImGui::BeginDisabled(modal);
     TopBar(s, c, W);
     switch (s.page) {
@@ -1378,7 +1661,7 @@ void Draw(Session& s, float scale) {
     }
     ImGui::EndDisabled();
     ImGui::End();
-    if (popup_modal || sync_modal) {
+    if (popup_modal || key_modal || sync_modal) {
         ImGui::SetNextWindowPos(viewport->Pos);
         ImGui::SetNextWindowSize(viewport->Size);
         ImGui::SetNextWindowFocus();
@@ -1386,6 +1669,7 @@ void Draw(Session& s, float scale) {
                                          ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoBackground);
         const Canvas overlay{ImGui::GetWindowDrawList(), scale, viewport->Pos};
         if (popup_modal) PopupOverlay(s, overlay, W, H);
+        else if (key_modal) SyncKeyDialog(s, overlay, W, H);
         else SyncDialog(s, overlay, W, H);
         ImGui::End();
     }
@@ -1397,10 +1681,14 @@ void Draw(Session& s, float scale) {
         else if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) {
             if (s.popup->confirm.empty()) s.Dismiss(); else s.Accept();
         }
+    } else if (key_modal) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) s.CloseKeyDialog();
+        else if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false))
+            s.SubmitKeys();
     } else if (sync_modal) {
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) s.sync->CloseDialog();
         else if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false)) {
-            if (!sync_view->signedIn && !sync_view->busy) s.sync->SignIn();
+            if (!sync_view->signedIn && !sync_view->busy) s.SyncClicked();
             else if (sync_view->signedIn && !sync_view->busy && !sync_view->conflict) s.sync->SyncNow();
         }
     } else if (!modal && s.page == Page::Language) {
@@ -1450,12 +1738,17 @@ public:
             else if (pressed[1]) s.Dismiss();
             return;
         }
+        if (s.key_dialog) {
+            if (pressed[1]) s.CloseKeyDialog();
+            else if (pressed[0]) s.SubmitKeys();
+            return;
+        }
         if (s.sync) {
             const auto sync_view = s.sync->View();
             if (sync_view && sync_view->dialog) {
                 if (pressed[1]) s.sync->CloseDialog();
                 else if (pressed[0]) {
-                    if (!sync_view->signedIn && !sync_view->busy) s.sync->SignIn();
+                    if (!sync_view->signedIn && !sync_view->busy) s.SyncClicked();
                     else if (sync_view->signedIn && !sync_view->busy && !sync_view->conflict)
                         s.sync->SyncNow();
                 }
@@ -1544,6 +1837,8 @@ public:
             << ",\"sync_last_time\":\"" << Escape(sync_view ? sync_view->lastSuccessUtc : std::string()) << "\""
             << ",\"sync_conflict\":" << (sync_view && sync_view->conflict ? "true" : "false")
             << ",\"sync_dialog\":" << (sync_view && sync_view->dialog ? "true" : "false")
+            << ",\"sync_configured\":" << (s.google_configured ? "true" : "false")
+            << ",\"sync_key_dialog\":" << (s.key_dialog ? "true" : "false")
             << ",\"game_busy\":" << (s.preparing ? "true" : "false")
             << ",\"discord_presence\":" << (s.discord_presence ? "true" : "false")
             << ",\"game_error\":\"" << Escape(s.game_error) << "\",\"report_busy\":" << (s.report_job.valid()?"true":"false")
@@ -1588,12 +1883,16 @@ private:
         else if (command == "renderer") s.SetRenderer(argument);
         else if (command == "check-updates") s.SetCheckUpdates(argument == "on");
         else if (command == "discord-presence") s.SetDiscordPresence(argument == "on");
-        else if (command == "sync-login") s.sync->SignIn();
+        else if (command == "sync-login") s.SyncClicked();
         else if (command == "sync-cancel-login" || command == "sync-cancel") s.sync->Cancel();
-        else if (command == "sync-now") s.sync->SyncNow();
+        else if (command == "sync-now") s.SyncClicked();
         else if (command == "sync-auto") s.sync->SetAutomatic(argument == "on");
-        else if (command == "sync-logout") s.sync->SignOut();
+        else if (command == "sync-logout") s.SignOutSync();
         else if (command == "sync-dialog") s.sync->OpenDialog();
+        else if (command == "sync-key-cancel") s.CloseKeyDialog();
+        else if (command == "sync-key-id") s.key_input_id = argument;
+        else if (command == "sync-key-secret") s.key_input_secret = argument;
+        else if (command == "sync-key-submit") s.SubmitKeys();
         else if (command == "sync-resolve") {
             if (argument == "local") s.sync->Resolve(sync::ConflictChoice::KeepLocal);
             else if (argument == "remote") s.sync->Resolve(sync::ConflictChoice::KeepRemote);
@@ -1648,6 +1947,7 @@ bool RunAutomated(Session& s) {
     }
     automation.Publish(s);
     ImGui::DestroyContext();
+    s.StopSyncForGame();
     s.SyncOnExit();
     s.mods.reset();
     return s.result == 1;
@@ -1704,7 +2004,7 @@ bool Show() {
     s.updater = std::make_unique<update::Updater>(app::ExeDir(), paths::Cache() / "update", mods::RecompVersion);
     if (s.check_updates) s.updater->Tick();
     // An automatic run waits for the first interactive screen.
-    if (!s.game_required && s.page != Page::Language) s.sync->RunAutomatic();
+    if (!s.game_required && s.page != Page::Language && s.google_configured) s.sync->RunAutomatic();
     if (!paths::MoveWarning().empty()) s.Message(T("message.folder_move"), paths::MoveWarning());
     {
         Gamepads gamepads;
@@ -1718,6 +2018,7 @@ bool Show() {
             if (s.updater && s.updater->Get().state == update::State::Ready) { s.relaunch = true; s.result = 0; }
         }
     }
+    s.StopSyncForGame();
     window.Close();
     s.SyncOnExit();
     s.mods.reset();

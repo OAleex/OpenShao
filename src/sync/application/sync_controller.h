@@ -13,6 +13,7 @@ namespace openshao::sync {
 
 class Clock;
 class DriveGateway;
+class HttpTransport;
 class LoginService;
 class OAuthSession;
 class RandomSource;
@@ -28,6 +29,8 @@ struct SyncView {
     bool automatic = false;
     bool dialog = false;
     bool conflict = false;
+    // The last sign-in attempt ended with an error, so the stored keys are suspect.
+    bool signInFailed = false;
     std::string account;
     std::string messageKey;  // Localized by the launcher; empty when silent.
     std::string message;     // Redacted failure detail for diagnostics; never shown as-is.
@@ -52,7 +55,7 @@ public:
     SyncController(OAuthSession& oauth, LoginService& login, DriveGateway& drive,
                    SaveStoreFactory& stores, Clock& clock, RandomSource& random,
                    std::filesystem::path statePath, AutomaticReader readAutomatic = {},
-                   AutomaticWriter writeAutomatic = {});
+                   AutomaticWriter writeAutomatic = {}, HttpTransport* http = nullptr);
     ~SyncController();
 
     SyncController(const SyncController&) = delete;

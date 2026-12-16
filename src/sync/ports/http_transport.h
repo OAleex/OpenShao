@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -16,6 +17,8 @@ struct HttpRequest {
     std::string url;
     std::vector<HttpHeader> headers;
     std::string body;
+    // The sign-in preflight needs to read Google's redirect target.
+    bool followRedirects = true;
 };
 
 struct HttpResponse {
@@ -30,6 +33,9 @@ class HttpTransport {
 public:
     virtual ~HttpTransport() = default;
     virtual HttpResponse Send(const HttpRequest& request) = 0;
+    // Lets the owner abort an in-flight transfer so starting the game never
+    // waits for a stalled request. Null clears the flag.
+    virtual void SetCancelFlag(const std::atomic<bool>* cancel) { (void)cancel; }
 };
 
 }  // namespace openshao::sync

@@ -47,6 +47,13 @@ struct Harness {
     LoginService login{session, browser, listener, random, 1000};
 
     std::string State() const { return QueryValue(browser.urls.back(), "state"); }
+
+    // Google answers a usable authorization request with a redirect to the sign-in page.
+    void Preflight() {
+        http.Enqueue({302,
+                      {{"Location", "https://accounts.google.com/v3/signin/identifier"}},
+                      ""});
+    }
 };
 
 }  // namespace
@@ -54,6 +61,7 @@ struct Harness {
 int main() {
     {
         Harness h;
+        h.Preflight();
         h.http.Enqueue({200,
                         {},
                         R"({"access_token":"access-1","refresh_token":"refresh-1",)"
@@ -68,37 +76,75 @@ int main() {
                   QueryValue(h.browser.urls[0], "code_challenge_method") == "S256" &&
                   QueryValue(h.browser.urls[0], "redirect_uri").starts_with("http://127.0.0.1:"),
               "the consent page uses PKCE and a loopback redirect");
-        Check(h.vault.stored() && h.http.requests.size() == 1,
-              "the authorization code is exchanged and the refresh token is stored");
+        Check(h.vault.stored() && h.http.requests.size() == 2 && !h.http.requests[0].followRedirects,
+              "the keys are checked first, then the code is exchanged and stored");
         Check(!h.listener.open_, "the callback listener is closed after the callback");
     }
 
     {
         Harness h;
+        h.http.Enqueue({302,
+                        {{"Location",
+                          "https://accounts.google.com/signin/oauth/error?authError=invalid_client"}},
+                        ""});
+        const LoginResult result = h.login.SignIn();
+        Check(result.status == LoginStatus::Failed &&
+                  result.message == "Google rejected the API keys",
+              "rejected keys fail before the browser opens");
+        Check(h.browser.urls.empty() && !h.listener.open_ && h.http.requests.size() == 1,
+              "rejected keys stop the flow without a browser or a second request");
+    }
+
+    {
+        Harness h;
+        h.http.Enqueue({400, {}, ""});
+        const LoginResult result = h.login.SignIn();
+        Check(result.status == LoginStatus::Failed &&
+                  result.message == "Google refused the sign-in request",
+              "a refused key check stops the flow");
+        Check(h.browser.urls.empty() && !h.listener.open_,
+              "a refused key check opens no browser");
+    }
+
+    {
+        Harness h;
+        const LoginResult result = h.login.SignIn();
+        Check(result.status == LoginStatus::Failed &&
+                  result.message == "the network request failed",
+              "a failed key check reports the network instead of waiting for a callback");
+        Check(h.browser.urls.empty() && !h.listener.open_,
+              "a failed key check opens no browser");
+    }
+
+    {
+        Harness h;
+        h.Preflight();
         h.listener.onAccept = [&]() -> std::optional<std::string> {
             return std::string(LoginService::kCallbackPath) + "?code=code-1&state=wrong";
         };
 
         const LoginResult result = h.login.SignIn();
-        Check(result.status == LoginStatus::Failed && h.http.requests.empty(),
+        Check(result.status == LoginStatus::Failed && h.http.requests.size() == 1,
               "a mismatched state stops before the token exchange");
     }
 
     {
         Harness h;
+        h.Preflight();
         h.listener.onAccept = [&]() -> std::optional<std::string> {
             return std::string(LoginService::kCallbackPath) + "?error=access_denied&state=" +
                    h.State();
         };
 
         const LoginResult result = h.login.SignIn();
-        Check(result.status == LoginStatus::Failed && h.http.requests.empty() &&
+        Check(result.status == LoginStatus::Failed && h.http.requests.size() == 1 &&
                   result.message.find("code") == std::string::npos,
               "a denied consent is reported without leaking the code");
     }
 
     {
         Harness h;
+        h.Preflight();
         h.browser.succeed = false;
         const LoginResult result = h.login.SignIn();
         Check(result.status == LoginStatus::Failed &&
@@ -109,12 +155,13 @@ int main() {
 
     {
         Harness h;
+        h.Preflight();
         h.listener.onAccept = [&]() -> std::optional<std::string> {
             h.login.Cancel();
             return std::nullopt;
         };
         const LoginResult result = h.login.SignIn();
-        Check(result.status == LoginStatus::Cancelled && h.http.requests.empty(),
+        Check(result.status == LoginStatus::Cancelled && h.http.requests.size() == 1,
               "cancellation stops the callback wait");
     }
 
@@ -160,6 +207,9 @@ int main() {
         testing::FakeBrowser browser;
         testing::FakeCallbackListener listener;
         testing::FakeRandomSource random{std::vector<std::uint8_t>(32, 9)};
+        http.Enqueue({302,
+                      {{"Location", "https://accounts.google.com/v3/signin/identifier"}},
+                      ""});
         OAuthSession session{http, clock, vault, Config()};
         LoginService login{session, browser, listener, random, 0};
         const LoginResult result = login.SignIn();

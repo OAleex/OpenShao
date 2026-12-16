@@ -16,6 +16,13 @@ public:
         std::filesystem::path saveRoot, std::filesystem::path statePath,
         SyncController::AutomaticReader readAutomatic,
         SyncController::AutomaticWriter writeAutomatic);
+
+    // Launcher-supplied credentials; empty strings leave sign-in unconfigured.
+    static std::unique_ptr<SyncRuntime> CreateWithCredentials(
+        std::filesystem::path saveRoot, std::filesystem::path statePath,
+        SyncController::AutomaticReader readAutomatic,
+        SyncController::AutomaticWriter writeAutomatic, std::string clientId,
+        std::string clientSecret);
     ~SyncRuntime();
 
     SyncRuntime(const SyncRuntime&) = delete;
@@ -40,6 +47,11 @@ public:
 
 private:
     SyncRuntime();
+    static std::unique_ptr<SyncRuntime> Build(
+        std::filesystem::path saveRoot, std::filesystem::path statePath,
+        SyncController::AutomaticReader readAutomatic,
+        SyncController::AutomaticWriter writeAutomatic, std::string clientId,
+        std::string clientSecret);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

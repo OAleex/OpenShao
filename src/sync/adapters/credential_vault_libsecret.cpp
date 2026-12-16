@@ -66,9 +66,7 @@ public:
         errorFree_ = reinterpret_cast<decltype(errorFree_)>(dlsym(library_, "g_error_free"));
     }
 
-    ~LibSecret() {
-        if (library_) dlclose(library_);
-    }
+    ~LibSecret() = default;
 
     LibSecret(const LibSecret&) = delete;
     LibSecret& operator=(const LibSecret&) = delete;
@@ -124,16 +122,22 @@ private:
     ErrorFreeFn errorFree_ = nullptr;
 };
 
+// GLib keeps the Secret Service GTypes, so the library loads once and is never unloaded.
+const LibSecret& Secret() {
+    static const LibSecret secret;
+    return secret;
+}
+
 class SecretServiceVault final : public Vault {
 public:
     bool Load(std::string& refreshToken, std::string& error) override {
         refreshToken.clear();
         error.clear();
-        if (!secret_.available()) {
+        if (!Secret().available()) {
             error = "no Secret Service provider is available";
             return false;
         }
-        if (!secret_.Lookup(refreshToken) || refreshToken.empty()) {
+        if (!Secret().Lookup(refreshToken) || refreshToken.empty()) {
             refreshToken.clear();
             error = "no stored sign-in";
             return false;
@@ -147,11 +151,11 @@ public:
             error = "the sign-in token is not storable";
             return false;
         }
-        if (!secret_.available()) {
+        if (!Secret().available()) {
             error = "persistent sign-in needs GNOME Keyring, KWallet or another Secret Service provider";
             return false;
         }
-        if (!secret_.Store(std::string(refreshToken))) {
+        if (!Secret().Store(std::string(refreshToken))) {
             error = "cannot save the sign-in to the Secret Service";
             return false;
         }
@@ -160,16 +164,13 @@ public:
 
     bool Erase(std::string& error) override {
         error.clear();
-        if (!secret_.available()) return true;
-        if (!secret_.Clear()) {
+        if (!Secret().available()) return true;
+        if (!Secret().Clear()) {
             error = "cannot remove the saved sign-in";
             return false;
         }
         return true;
     }
-
-private:
-    LibSecret secret_;
 };
 
 }  // namespace

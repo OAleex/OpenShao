@@ -189,6 +189,15 @@ int main() {
     {
         Harness h;
         Check(h.SignIn(), "the harness signs in");
+        h.http.Enqueue({401, {}, R"({"error":"invalid_client"})"});
+        OAuthFailure failure;
+        Check(!h.session.Refresh(failure) && failure.message == "Google rejected the API keys",
+              "a rejected client is reported as rejected keys");
+    }
+
+    {
+        Harness h;
+        Check(h.SignIn(), "the harness signs in");
         h.http.Enqueue({401, {}, ""});
         h.http.Enqueue({200, {}, R"({"access_token":"access-2","expires_in":3600})"});
         h.http.Enqueue({200, {}, R"({"ok":true})"});

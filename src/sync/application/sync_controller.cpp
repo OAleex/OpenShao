@@ -6,6 +6,7 @@
 #include "sync/domain/clock.h"
 #include "sync/domain/random.h"
 #include "sync/ports/drive_gateway.h"
+#include "sync/ports/http_transport.h"
 #include "sync/ports/random_source.h"
 #include "sync/ports/save_store_factory.h"
 #include <exception>
@@ -61,7 +62,7 @@ const char* SyncStatusKey(SyncStatus status) {
 SyncController::SyncController(OAuthSession& oauth, LoginService& login, DriveGateway& drive,
                                SaveStoreFactory& stores, Clock& clock, RandomSource& random,
                                std::filesystem::path statePath, AutomaticReader readAutomatic,
-                               AutomaticWriter writeAutomatic)
+                               AutomaticWriter writeAutomatic, HttpTransport* http)
     : published_(std::make_shared<const SyncView>()),
       oauth_(oauth),
       login_(login),
@@ -71,7 +72,10 @@ SyncController::SyncController(OAuthSession& oauth, LoginService& login, DriveGa
       random_(random),
       statePath_(std::move(statePath)),
       readAutomatic_(std::move(readAutomatic)),
-      writeAutomatic_(std::move(writeAutomatic)) {}
+      writeAutomatic_(std::move(writeAutomatic)) {
+    // The transport aborts a stalled request as soon as Cancel() is requested.
+    if (http) http->SetCancelFlag(&cancel_);
+}
 
 SyncController::~SyncController() {
     cancel_ = true;
@@ -162,6 +166,7 @@ void SyncController::SignIn() {
         view_.dialog = true;
         view_.messageKey.clear();
         view_.message.clear();
+        view_.signInFailed = false;
         view_.status = SyncStatus::Authorizing;
         view_.busy = true;
     }
@@ -179,6 +184,7 @@ void SyncController::RunLogin() {
         view_.status = SyncStatus::SignedOut;
         view_.conflict = false;
         view_.busy = false;
+        view_.signInFailed = result.status == LoginStatus::Failed;
         view_.messageKey =
             result.status == LoginStatus::Cancelled ? "" :
             result.status == LoginStatus::NotConfigured ? "sync.message_not_configured" :
@@ -191,6 +197,7 @@ void SyncController::RunLogin() {
         view_.signedIn = true;
         view_.account = kAccount;
         view_.status = SyncStatus::Syncing;
+        view_.signInFailed = false;
         view_.messageKey.clear();
         view_.message.clear();
     }
@@ -335,6 +342,7 @@ void SyncController::SignOut() {
         view_.account.clear();
         view_.status = SyncStatus::SignedOut;
         view_.conflict = false;
+        view_.signInFailed = false;
         view_.lastSuccessUtc.clear();
         view_.lastResult = "signed_out";
         view_.remoteDeviceId.clear();

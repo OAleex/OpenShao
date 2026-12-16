@@ -299,6 +299,7 @@ def main():
             state = launcher.wait(lambda s: s['page'] == 'play', 'The launcher must open for sync')
             assert state['sync_signed_in'] is False and state['sync_account'] == ''
             assert state['sync_state'] == 'signed_out' and state['sync_auto'] is False
+            assert state['sync_configured'] is False and state['sync_key_dialog'] is False
             launcher.send('page files', 'sync-dialog')
             launcher.wait(lambda s: s['page'] == 'files' and s['sync_dialog'] is True,
                           'Sync must open the sign-in dialog')
@@ -308,8 +309,12 @@ def main():
             launcher.send('sync-auto off')
             launcher.wait(lambda s: s['sync_auto'] is False, 'The automatic preference can be turned off')
             launcher.send('sync-now')
-            launcher.wait(lambda s: s['sync_dialog'] is True and s['sync_state'] == 'signed_out',
-                          'Sync while signed out must ask for sign-in')
+            launcher.wait(lambda s: s['sync_key_dialog'] is True and s['sync_dialog'] is False,
+                          'Sync without configured keys must ask for the Google API keys')
+            assert tomllib.loads(settings.read_text())['sync'].get('client_id') is None, \
+                'Keys must stay out of the settings until a sync succeeds'
+            launcher.send('sync-key-cancel')
+            launcher.wait(lambda s: s['sync_key_dialog'] is False, 'The key dialog can be cancelled')
             launcher.send('close')
             assert launcher.exit_code() == 0
             config = tomllib.loads(settings.read_text())

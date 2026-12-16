@@ -97,6 +97,9 @@ struct Harness {
 };
 
 void SignIn(Harness& h) {
+    h.http.Enqueue({302,
+                    {{"Location", "https://accounts.google.com/v3/signin/identifier"}},
+                    ""});
     h.http.Enqueue({200,
                     {},
                     R"({"access_token":"access-1","refresh_token":"refresh-1",)"
@@ -262,12 +265,37 @@ int main() {
               "the rejected token check completes");
         const auto view = h.View();
         Check(!view->signedIn && view->status == SyncStatus::SignedOut &&
-                  view->lastResult == "signed_out",
-              "a rejected token returns to the signed-out row");
+                  view->lastResult == "signed_out" && !view->signInFailed,
+              "a rejected token returns to the signed-out row without flagging the keys");
+    }
+
+    {
+        Harness h("rejected-keys");
+        h.http.Enqueue({302,
+                        {{"Location",
+                          "https://accounts.google.com/signin/oauth/error?authError=invalid_client"}},
+                        ""});
+        h.Create();
+        h.controller->Initialize();
+        h.controller->SignIn();
+        Check(h.controller->WaitForIdle(std::chrono::milliseconds(5000)),
+              "the rejected-key sign-in finishes");
+        auto view = h.View();
+        Check(!view->signedIn && view->status == SyncStatus::SignedOut && view->signInFailed &&
+                  view->messageKey == "sync.message_sign_in_failed" &&
+                  view->message == "Google rejected the API keys",
+              "rejected keys are reported as a sign-in failure");
+        SignIn(h);
+        view = h.View();
+        Check(view->signedIn && !view->signInFailed,
+              "a successful sign-in clears the failure flag");
     }
 
     {
         Harness h("cancel-login");
+        h.http.Enqueue({302,
+                        {{"Location", "https://accounts.google.com/v3/signin/identifier"}},
+                        ""});
         h.listener.onAccept = [&h]() -> std::optional<std::string> {
             h.controller->Cancel();
             return std::nullopt;
@@ -279,7 +307,7 @@ int main() {
               "the cancelled sign-in finishes");
         const auto view = h.View();
         Check(!view->signedIn && view->status == SyncStatus::SignedOut &&
-                  view->messageKey.empty() && !h.vault.stored(),
+                  view->messageKey.empty() && !h.vault.stored() && !view->signInFailed,
               "cancelling sign-in returns to the signed-out row without an error");
     }
 

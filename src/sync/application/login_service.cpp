@@ -77,6 +77,11 @@ LoginResult LoginService::SignIn() {
     const std::string challenge = CodeChallenge(verifier);
     const std::string url = oauth_.AuthorizationUrl(state, challenge, redirectUri);
 
+    if (!oauth_.CheckAuthorization(url, error)) {
+        // A cancel during the key check aborts the request like any other transfer.
+        if (cancel_) return Cancelled();
+        return Failed(std::move(error));
+    }
     if (!browser_.Open(url, error)) return Failed(std::move(error));
 
     const auto deadline = std::chrono::steady_clock::now() +

@@ -46,6 +46,10 @@ public:
     std::string AuthorizationUrl(std::string_view state, std::string_view challenge,
                                  std::string_view redirectUri) const;
 
+    // Rejects keys Google would refuse before the browser opens, so a typo
+    // stops the flow instead of waiting for a callback that never arrives.
+    bool CheckAuthorization(const std::string& url, std::string& error);
+
     bool ExchangeCode(std::string_view code, std::string_view verifier,
                       std::string_view redirectUri, OAuthFailure& failure);
 

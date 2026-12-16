@@ -200,6 +200,7 @@ public:
     bool CreateSnapshot(const DriveMetadata& metadata, std::string_view bytes, RemoteFile& out,
                         DriveFailure& failure) override {
         ++writes;
+        if (onSnapshotCreate) onSnapshotCreate();
         if (failSnapshotCreate) {
             failure.code = SyncErrorCode::Offline;
             failure.message = "injected create failure";
@@ -289,6 +290,7 @@ public:
     int manifestWrites = 0;
     int failManifestWrites = 0;
     bool failSnapshotCreate = false;
+    std::function<void()> onSnapshotCreate;
     SyncErrorCode failDownload = SyncErrorCode::None;
     SyncErrorCode failFind = SyncErrorCode::None;
 

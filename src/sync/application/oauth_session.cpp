@@ -1,6 +1,7 @@
 #include "oauth_session.h"
 #include "mods/json.h"
 #include "sync/domain/url.h"
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -51,8 +52,24 @@ bool ParseTokenBody(const std::string& body, mods::Json& root) {
 std::string TokenErrorMessage(const mods::Json& root) {
     const std::string error = StringMember(root, "error");
     if (error.empty()) return "token endpoint refused the request";
+    // The keys are the only user-supplied part, so name them instead of the OAuth code.
+    if (error == "invalid_client" || error == "unauthorized_client")
+        return "Google rejected the API keys";
+    if (error == "redirect_uri_mismatch") return "the OAuth client does not allow this redirect URI";
     // Only the fixed error code is surfaced; descriptions may echo request data.
     return "token endpoint error: " + error;
+}
+
+std::string Header(const HttpResponse& response, std::string_view name) {
+    for (const auto& header : response.headers) {
+        if (header.name.size() != name.size()) continue;
+        bool same = true;
+        for (std::size_t i = 0; i < name.size() && same; ++i)
+            same = std::tolower(static_cast<unsigned char>(header.name[i])) ==
+                   std::tolower(static_cast<unsigned char>(name[i]));
+        if (same) return header.value;
+    }
+    return {};
 }
 
 }  // namespace
@@ -156,6 +173,36 @@ std::string OAuthSession::AuthorizationUrl(std::string_view state, std::string_v
     url += "&code_challenge_method=S256";
     url += "&access_type=offline";
     return url;
+}
+
+bool OAuthSession::CheckAuthorization(const std::string& url, std::string& error) {
+    error.clear();
+    HttpRequest request;
+    request.method = "GET";
+    request.url = url;
+    request.followRedirects = false;
+    HttpResponse response;
+    try {
+        response = http_.Send(request);
+    } catch (const std::exception&) {
+        error = "the network request failed";
+        return false;
+    }
+    if (response.status >= 300 && response.status < 400) {
+        // Google answers bad keys or scopes with an error page instead of the consent page.
+        const std::string location = Header(response, "Location");
+        if (location.find("oauth/error") != std::string::npos ||
+            location.find("authError=") != std::string::npos) {
+            error = "Google rejected the API keys";
+            return false;
+        }
+        return true;
+    }
+    if (response.status >= 400) {
+        error = "Google refused the sign-in request";
+        return false;
+    }
+    return true;
 }
 
 bool OAuthSession::ExchangeCode(std::string_view code, std::string_view verifier,

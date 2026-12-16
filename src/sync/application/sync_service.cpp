@@ -435,20 +435,27 @@ SyncOutcome SyncService::Run() {
         return Failure(SyncStatus::Error, SyncErrorCode::Protocol, "the sync state has no device id");
     if (state_.logicalId.empty()) state_.logicalId = std::string(kLogicalId);
 
+    // An aborted request reports a transport failure; the caller asked to cancel.
+    const auto finish = [this](SyncOutcome outcome) {
+        if (Cancelled() && outcome.status == SyncStatus::Error &&
+            outcome.error.code != SyncErrorCode::Cancelled)
+            return CancelledOutcome();
+        return outcome;
+    };
     SyncOutcome outcome;
     for (int attempt = 0; attempt < 2; ++attempt) {
         LocalTree local;
-        if (!Enumerate(local, outcome)) return outcome;
+        if (!Enumerate(local, outcome)) return finish(std::move(outcome));
         RemoteTree remote;
         bool present = false;
-        if (!ReadRemote(remote, present, outcome)) return outcome;
+        if (!ReadRemote(remote, present, outcome)) return finish(std::move(outcome));
         outcome = Decide(local, remote, present);
         if (attempt == 0 && outcome.status == SyncStatus::Conflict &&
             outcome.error.code == SyncErrorCode::Conflict)
             continue;
-        return outcome;
+        return finish(std::move(outcome));
     }
-    return outcome;
+    return finish(std::move(outcome));
 }
 
 SyncOutcome SyncService::Resolve(ConflictChoice choice) {
@@ -456,23 +463,30 @@ SyncOutcome SyncService::Resolve(ConflictChoice choice) {
         return Failure(SyncStatus::Error, SyncErrorCode::Protocol, "the sync state has no device id");
     if (state_.logicalId.empty()) state_.logicalId = std::string(kLogicalId);
 
+    // Keep a conflict outcome intact; only a failed request becomes a cancellation.
+    const auto finish = [this](SyncOutcome outcome) {
+        if (Cancelled() && outcome.status == SyncStatus::Error &&
+            outcome.error.code != SyncErrorCode::Cancelled)
+            return CancelledOutcome();
+        return outcome;
+    };
     SyncOutcome outcome;
     LocalTree local;
-    if (!Enumerate(local, outcome)) return outcome;
+    if (!Enumerate(local, outcome)) return finish(std::move(outcome));
     RemoteTree remote;
     bool present = false;
-    if (!ReadRemote(remote, present, outcome)) return outcome;
+    if (!ReadRemote(remote, present, outcome)) return finish(std::move(outcome));
 
     if (!present) {
         if (choice == ConflictChoice::KeepRemote) return Noop();
-        return Push(local, nullptr, state_.baseSnapshotId);
+        return finish(Push(local, nullptr, state_.baseSnapshotId));
     }
     switch (choice) {
-        case ConflictChoice::KeepRemote: return Pull(remote, local.paths, outcome);
+        case ConflictChoice::KeepRemote: return finish(Pull(remote, local.paths, outcome));
         case ConflictChoice::KeepLocal:
-            return Push(local, &remote, state_.baseSnapshotId);
+            return finish(Push(local, &remote, state_.baseSnapshotId));
         case ConflictChoice::KeepBoth:
-            return Push(local, &remote, remote.manifest.snapshotId);
+            return finish(Push(local, &remote, remote.manifest.snapshotId));
     }
     return Failure(SyncStatus::Error, SyncErrorCode::Protocol, "unknown conflict choice");
 }
